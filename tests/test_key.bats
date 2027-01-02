@@ -20,7 +20,7 @@ teardown() {
 # key.sh needs the real `age`/`age-keygen` binaries — skip
 # gracefully rather than failing when they're not installed on the runner.
 skip_if_no_age() {
-  command -v age >/dev/null 2>&1 && command -v age-keygen >/dev/null 2>&1 || skip "age/age-keygen not installed"
+  command -v age >/dev/null 2>&1 && command -v age-keygen >/dev/null 2>&1 || agmsg_age_unavailable "age/age-keygen not installed"
 }
 
 bind_testteam() {
@@ -111,6 +111,165 @@ EOF
   # implication belongs to this path only, so it is stated in the guidance
   # rather than left for the reader to derive.
   [[ "$output" == *"losing this device loses"* ]]
+}
+
+# Without the age programs on PATH the bundled age makes the key, and nothing is asked of the user.
+@test "key generate: with age and age-keygen off PATH the bundled age makes a key the age program accepts" {
+  skip_if_no_age
+  local bin="$BATS_TEST_TMPDIR/noage" d f name
+  mkdir -p "$bin"
+  for d in $(printf '%s' "$PATH" | tr ':' ' '); do
+    [ -d "$d" ] || continue
+    for f in "$d"/*; do
+      name="${f##*/}"
+      case "$name" in age|age-keygen) continue ;; esac
+      [ -e "$bin/$name" ] || ln -s "$f" "$bin/$name" 2>/dev/null || true
+    done
+  done
+  PATH="$bin" run bash "$SCRIPTS/key.sh" generate testteam
+  [ "$status" -eq 0 ]
+  case "$output" in *"Generated a new key for team 'testteam'"*) ;; *) false ;; esac
+  case "$output" in *"brew install age"*) false ;; esac
+  local identity recipient
+  identity="$(find "$TEST_SKILL_DIR/run/remote-credentials/testteam/keys" -name '*.key' | head -n1)"
+  [ -n "$identity" ]
+  recipient="$(jq -r '.remote_key.current.recipient' "$TEST_SKILL_DIR/teams/testteam/config.json")"
+  [ "$(age-keygen -y "$identity")" = "$recipient" ]
+}
+
+# A new classic secret key, whatever age-keygen is installed here.
+classic_age_secret() {
+  node "$SCRIPTS/internal/age-tool.mjs" keygen 2>/dev/null | grep '^AGE-SECRET-KEY-'
+}
+
+# age-keygen 1.4.0 makes a post-quantum key (age1pq1...) unless told otherwise; the teams' key format is
+# the classic one. The stand-in behaves like that program: $1 = "choice" knows -pq=false, "nochoice" does not.
+pq_age_keygen_first_on_path() {
+  PQ_BIN="$BATS_TEST_TMPDIR/pqbin"
+  mkdir -p "$PQ_BIN"
+  cat > "$PQ_BIN/age-keygen" <<'SH'
+#!/usr/bin/env bash
+case "$*" in
+  *--help*) [ "$PQ_KIND" = nochoice ] || echo "    -pq=false   Generate a classic X25519 key pair" >&2; exit 2 ;;
+esac
+out="" classic=0 pub="age1pq1$(printf 'q%.0s' {1..1900})"
+while [ $# -gt 0 ]; do
+  case "$1" in -pq=false) classic=1 ;; -o) out="$2"; shift ;; esac
+  shift
+done
+echo "${out##*/} classic=$classic" >> "$PQ_LOG"
+[ "$classic" = 0 ] || pub="age1$(printf 'q%.0s' {1..58})"
+printf '# created: 2027-01-01T00:00:00Z\n# public key: %s\nAGE-SECRET-KEY-STANDIN\n' "$pub" > "$out"
+SH
+  printf '#!/usr/bin/env bash\nexit 1\n' > "$PQ_BIN/age"
+  chmod +x "$PQ_BIN/age-keygen" "$PQ_BIN/age"
+  export PQ_KIND="$1" PQ_LOG="$BATS_TEST_TMPDIR/pq.log"
+  : > "$PQ_LOG"
+}
+
+@test "key generate and rotate: an age-keygen that makes post-quantum keys is not used for a new key" {
+  pq_age_keygen_first_on_path choice
+  PATH="$PQ_BIN:$PATH" run bash "$SCRIPTS/key.sh" generate testteam
+  [ "$status" -eq 0 ]
+  local cfg="$TEST_SKILL_DIR/teams/testteam/config.json"
+  jq -r '.remote_key.current.recipient' "$cfg" | grep -Eqx 'age1[0-9a-z]{58}'
+  stub_current_age_snapshot
+  PATH="$PQ_BIN:$PATH" run bash "$SCRIPTS/key.sh" rotate testteam
+  [ "$status" -eq 0 ]
+  # Two keys now, both of the classic kind.
+  [ "$(grep -Exh '# public key: age1[0-9a-z]{58}' "$TEST_SKILL_DIR"/run/remote-credentials/testteam/keys/*.key | sort -u | wc -l | tr -d ' ')" = 2 ]
+  [ ! -s "$PQ_LOG" ]
+}
+
+@test "key generate: the age-keygen program is asked for the classic kind when it has to make the key" {
+  pq_age_keygen_first_on_path choice
+  PATH="$PQ_BIN:$PATH" AGMSG_AGE_IMPL=binary run bash "$SCRIPTS/key.sh" generate testteam
+  [ "$status" -eq 0 ]
+  grep -q 'classic=1' "$PQ_LOG"
+  jq -r '.remote_key.current.recipient' "$TEST_SKILL_DIR/teams/testteam/config.json" | grep -Eqx 'age1[0-9a-z]{58}'
+}
+
+@test "key generate: a key of another kind is refused and nothing of it is kept" {
+  pq_age_keygen_first_on_path nochoice
+  PATH="$PQ_BIN:$PATH" AGMSG_AGE_IMPL=binary run bash "$SCRIPTS/key.sh" generate testteam
+  [ "$status" -ne 0 ]
+  case "$output" in *"not of the kind agmsg uses"*) ;; *) false ;; esac
+  [ "$(jq -r '.remote_key // "none"' "$TEST_SKILL_DIR/teams/testteam/config.json")" = none ]
+  [ -z "$(find "$TEST_SKILL_DIR/run/remote-credentials/testteam/keys" -name '*.key')" ]
+}
+
+@test "key generate and rotate: a key making that fails says why, uses no other program and leaves no file" {
+  pq_age_keygen_first_on_path choice
+  local tool="$SCRIPTS/internal/age-tool.mjs" keys="$TEST_SKILL_DIR/run/remote-credentials/testteam/keys" before
+  cp "$tool" "$BATS_TEST_TMPDIR/age-tool.real"
+  # Writes half a file, then fails, as a full disk would.
+  cat > "$BATS_TEST_TMPDIR/age-tool.broken" <<'JS'
+import { writeFileSync } from "node:fs";
+writeFileSync(process.argv[process.argv.indexOf("-o") + 1], "# created: half");
+process.stderr.write("agmsg: the disk is full\n");
+process.exit(1);
+JS
+  cp "$BATS_TEST_TMPDIR/age-tool.broken" "$tool"
+  PATH="$PQ_BIN:$PATH" run bash "$SCRIPTS/key.sh" generate testteam
+  [ "$status" -ne 0 ]
+  case "$output" in *"the disk is full"*) ;; *) false ;; esac
+  [ ! -s "$PQ_LOG" ]
+  [ -z "$(find "$keys" -type f)" ]
+
+  cp "$BATS_TEST_TMPDIR/age-tool.real" "$tool"
+  bash "$SCRIPTS/key.sh" generate testteam
+  stub_current_age_snapshot
+  before="$(find "$keys" -type f | sort)"
+  cp "$BATS_TEST_TMPDIR/age-tool.broken" "$tool"
+  PATH="$PQ_BIN:$PATH" run bash "$SCRIPTS/key.sh" rotate testteam
+  [ "$status" -ne 0 ]
+  case "$output" in *"the disk is full"*) ;; *) false ;; esac
+  [ ! -s "$PQ_LOG" ]
+  [ "$(find "$keys" -type f | sort)" = "$before" ]
+}
+
+# What the lookup answers on a computer without node: a bare name that is not there.
+no_node_new_identity() {
+  PATH="$PQ_BIN:$PATH" run bash -c 'SCRIPT_DIR="$1"; source "$1/lib/node.sh"; source "$1/lib/age.sh"
+    agmsg_resolve_node() { echo no-such-node; }; agmsg_age_new_identity "$2"' _ "$SCRIPTS" "$1"
+}
+
+@test "agmsg_age_new_identity: without node the program makes a classic key" {
+  pq_age_keygen_first_on_path choice
+  local file="$BATS_TEST_TMPDIR/program.key"
+  no_node_new_identity "$file"
+  [ "$status" -eq 0 ]
+  grep -Eq '^# public key: age1[0-9a-z]{58}$' "$file"
+  grep -q 'classic=1' "$PQ_LOG"
+}
+
+@test "agmsg_age_new_identity: the vendored age asked for by name is never replaced by the program" {
+  pq_age_keygen_first_on_path choice
+  local file="$BATS_TEST_TMPDIR/forced.key"
+  AGMSG_AGE_IMPL=js no_node_new_identity "$file"
+  [ "$status" -eq 1 ]
+  case "$output" in *"node was not found"*) ;; *) false ;; esac
+  [ ! -e "$file" ]
+  [ ! -s "$PQ_LOG" ]
+}
+
+@test "agmsg_age_new_identity: a named node that is not there is an error, not a reason to use the program" {
+  pq_age_keygen_first_on_path choice
+  local file="$BATS_TEST_TMPDIR/named.key"
+  PATH="$PQ_BIN:$PATH" AGMSG_NODE="$BATS_TEST_TMPDIR/no-node" run bash -c 'SCRIPT_DIR="$1"; source "$1/lib/node.sh"
+    source "$1/lib/age.sh"; agmsg_age_new_identity "$2"' _ "$SCRIPTS" "$file"
+  [ "$status" -eq 1 ]
+  [ -n "$output" ]
+  [ ! -e "$file" ]
+  [ ! -s "$PQ_LOG" ]
+}
+
+@test "agmsg_age_new_identity: a file that is already there is not touched" {
+  local file="$BATS_TEST_TMPDIR/mine.key"
+  echo mine > "$file"
+  run bash -c 'SCRIPT_DIR="$1"; source "$1/lib/node.sh"; source "$1/lib/age.sh"; agmsg_age_new_identity "$2"' _ "$SCRIPTS" "$file"
+  [ "$status" -eq 1 ]
+  [ "$(cat "$file")" = mine ]
 }
 
 @test "key generate: a caller that owns the guidance gets the facts without ours" {
@@ -292,7 +451,7 @@ EOF
 
 @test "key import --identity-stdin: establishes the first epoch for a team with no key yet" {
   skip_if_no_age
-  secret=$(age-keygen 2>/dev/null | grep '^AGE-SECRET-KEY-')
+  secret=$(classic_age_secret)
   run bash -c "printf '%s' '$secret' | bash '$SCRIPTS/key.sh' import testteam --identity-stdin"
   [ "$status" -eq 0 ]
   [[ "$output" == *"Imported key for team 'testteam'"* ]]
@@ -300,7 +459,7 @@ EOF
 
 @test "key import --key-id: preserves the authority key id and is idempotent" {
   skip_if_no_age
-  secret=$(age-keygen 2>/dev/null | grep '^AGE-SECRET-KEY-')
+  secret=$(classic_age_secret)
   run bash -c "printf '%s' '$secret' | bash '$SCRIPTS/key.sh' import testteam --key-id epoch-handed --identity-stdin"
   [ "$status" -eq 0 ]
   config="$SCRIPTS/../teams/testteam/config.json"
@@ -312,7 +471,7 @@ EOF
 
 @test "key import: legacy positional identity warns on stderr; --identity-stdin does not" {
   skip_if_no_age
-  secret=$(age-keygen 2>/dev/null | grep '^AGE-SECRET-KEY-')
+  secret=$(classic_age_secret)
   run bash "$SCRIPTS/key.sh" import testteam "$secret"
   [[ "$output" == *"prefer --identity-stdin"* ]]
   bash "$SCRIPTS/key.sh" import testteam "$secret" >/dev/null
@@ -358,7 +517,7 @@ EOF
 @test "key import: mismatched identity for an already-keyed team is rejected (fail closed)" {
   skip_if_no_age
   bash "$SCRIPTS/key.sh" generate testteam
-  other_secret=$(age-keygen 2>/dev/null | grep '^AGE-SECRET-KEY-')
+  other_secret=$(classic_age_secret)
   run bash -c "printf '%s' '$other_secret' | bash '$SCRIPTS/key.sh' import testteam --identity-stdin"
   [ "$status" -ne 0 ]
   [[ "$output" == *"does not match"* ]]
@@ -510,6 +669,9 @@ EOS
   run bash "$SCRIPTS/key.sh" rotate testteam
   [ "$status" -eq 0 ]
   [[ "$output" == *"Generated replacement key"* ]]
+  # From the first key (epoch 1) the replacement is epoch 2, the number the server
+  # records; the journal calls the same transition revision 1.
+  printf '%s\n' "$output" | grep -qF "(epoch=2, revision=1, key_id=epoch-"
   journal="$SCRIPTS/../teams/testteam/roster.jsonl"
   epoch=$(python3 -c "import json; print([json.loads(x) for x in open('$journal') if json.loads(x).get('type') == 'key_rotated'][-1]['epoch'])")
   key_id=$(python3 -c "import json; print([json.loads(x) for x in open('$journal') if json.loads(x).get('type') == 'key_rotated'][-1]['key_id'])")
@@ -571,10 +733,24 @@ EOS
   [ -f "$identity" ]
 }
 
+@test "key import: no flag combination imports an epoch that was not announced" {
+  skip_if_no_age
+  first=$(classic_age_secret)
+  second=$(classic_age_secret)
+  run bash -c "printf '%s' '$first' | bash '$SCRIPTS/key.sh' import testteam --key-id epoch-one --identity-stdin"
+  [ "$status" -eq 0 ]
+  for flags in "--chain-member" "--chain-member --key-id epoch-two" "--key-id epoch-two" "--key-id epoch-one --chain-member"; do
+    run bash -c "printf '%s' '$second' | bash '$SCRIPTS/key.sh' import testteam $flags --identity-stdin"
+    [ "$status" -ne 0 ]
+  done
+  [ ! -f "$SCRIPTS/../run/remote-credentials/testteam/keys/epoch-two.key" ]
+  [ "$(age-keygen -y "$SCRIPTS/../run/remote-credentials/testteam/keys/epoch-one.key")" = "$(printf '%s' "$first" | age-keygen -y)" ]
+}
+
 @test "key import: rejects an authority key id absent from announced rotations" {
   skip_if_no_age
   bash "$SCRIPTS/key.sh" generate testteam
-  secret=$(age-keygen 2>/dev/null | grep '^AGE-SECRET-KEY-')
+  secret=$(classic_age_secret)
 
   run bash -c "printf '%s' '$secret' | bash '$SCRIPTS/key.sh' import testteam --key-id epoch-unannounced --identity-stdin"
   [ "$status" -ne 0 ]

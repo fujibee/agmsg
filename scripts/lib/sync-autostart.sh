@@ -132,7 +132,11 @@ agmsg_agmsgd_bring_back() {   # <remote.sh path>
     # `daemon start` less than 30 s ago is under way even if the owner has not claimed yet, so a
     # session opening in that gap does not start a second one -- but only while that start's
     # process is alive and really is this install's daemon.sh (see _agmsg_start_process_is_ours).
-    _row="$(sqlite3 -readonly -cmd '.timeout 100' -separator ' ' "$_root/run/install.db" "SELECT i.op_gen, COALESCE(i.set_by,'-'), COALESCE(CAST(strftime('%s','now') - strftime('%s', i.set_at) AS INTEGER), 9999), o.state, COALESCE(o.executor_pid,0), COALESCE(CAST(strftime('%s','now') - strftime('%s', o.started_at) AS INTEGER), 9999) FROM daemon_intent i CROSS JOIN daemon_owner o;" 2>/dev/null)" || _row=""
+    # A normal open with query_only, not -readonly: a -readonly connection cannot open the live WAL
+    # file after its last writer died uncleanly (lib/sqlite-output.sh), which would read as no row
+    # and skip the start. The file is checked first, so a missing install.db is never created.
+    _row=""
+    [ ! -f "$_root/run/install.db" ] || _row="$(sqlite3 -batch -cmd '.timeout 100' -separator ' ' "$_root/run/install.db" "pragma query_only=1; SELECT i.op_gen, COALESCE(i.set_by,'-'), COALESCE(CAST(strftime('%s','now') - strftime('%s', i.set_at) AS INTEGER), 9999), o.state, COALESCE(o.executor_pid,0), COALESCE(CAST(strftime('%s','now') - strftime('%s', o.started_at) AS INTEGER), 9999) FROM daemon_intent i CROSS JOIN daemon_owner o;" 2>/dev/null)" || _row=""
     read -r _gen _by _age _ostate _opid _oage <<< "$_row"
     case "$_gen" in ''|*[!0-9]*) _gen="" ;; esac
     case "$_age" in ''|*[!0-9]*) _age=9999 ;; esac
@@ -210,8 +214,14 @@ agmsg_sync_autostart() {
   local elapsed_start=$SECONDS
 
   local team out rc tmp started="" failed="" slow=""
+  # A team that syncs on demand has no engine to start: skipped here, by reading
+  # its mode record (a shell builtin, no process), before anything is spawned.
+  local _mode_root="${AGMSG_SYNC_CONNECTION_DIR:-${remote_sh%/scripts/remote.sh}}" _mode_line
   for team in "$@"; do
     [ -n "$team" ] || continue
+    _mode_line=""
+    [ -f "$_mode_root/run/remote-sync.$team.mode" ] && { IFS= read -r _mode_line < "$_mode_root/run/remote-sync.$team.mode" || true; }
+    [ "${_mode_line%$'\r'}" = fetch ] && continue
     # WHY THERE IS NO REFUSAL CHECK HERE, having had one (#773).
     #
     # The version of this that read `remote.sh status` before each start

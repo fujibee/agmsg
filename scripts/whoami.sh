@@ -12,6 +12,9 @@ set -euo pipefail
 #   If type is omitted, auto-detect from env vars and process tree.
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+# On a Duet container, start agmsgd when it is turned on and not running (lib/duet-life.sh).
+# shellcheck source=lib/duet-life.sh
+. "$SCRIPT_DIR/lib/duet-life.sh" && agmsg_duet_life_support "${SCRIPT_DIR%/scripts}"
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/lib/type-registry.sh"
 # shellcheck disable=SC1091
@@ -59,6 +62,8 @@ TEAMS_DIR="$SCRIPT_DIR/../teams"
 source "$SCRIPT_DIR/lib/resolve-project.sh"
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/lib/storage.sh"
+# shellcheck disable=SC1091
+source "$SCRIPT_DIR/lib/team-alias.sh"
 PROJECT_PATH="$(agmsg_resolve_project "$PROJECT_PATH" "$AGENT_TYPE")"
 AGENT_TYPE_SQL=$(printf '%s' "$AGENT_TYPE" | LC_ALL=C sed "s/'/''/g")
 
@@ -116,15 +121,43 @@ if [ -z "$EXACT_MATCHES" ] && [ -z "$SUGGESTED_MATCHES" ]; then
   exit 0
 fi
 
+# The machine-readable fields above and below always carry the real
+# directory name -- never the alias -- so every program parsing this
+# output (dispatch.sh, export.sh, reset.sh, this script's own identities
+# comparisons, and anything downstream that feeds a team name straight
+# back into another command) keeps the one stable token it already
+# assumed. When "my-team" is among the teams just printed AND it
+# currently has an effective second name, ONE extra line follows, for a
+# person or an agent reading this output directly -- never parsed by
+# anything else, so its wording is free to change. No alias on file at
+# all costs nothing beyond the checks already paid: no process, and the
+# machine line above is byte-identical to what this script printed before
+# this feature existed.
+_agmsg_whoami_print_alias_note() {   # <comma-list of real team names just printed>
+  local list="$1" part
+  local IFS=','
+  for part in $list; do
+    [ "$part" = "my-team" ] || continue
+    agmsg_team_display_name my-team
+    if [ "$_AGMSG_TEAM_ALIAS_RESULT" != my-team ]; then
+      echo "team my-team is called $_AGMSG_TEAM_ALIAS_RESULT; use either name"
+    fi
+    return 0
+  done
+  return 0
+}
+
 if [ -z "$EXACT_MATCHES" ]; then
   # SUGGESTED_MATCHES is "team\tagent" per line; preserve that order.
   AGENT_NAMES=$(echo "$SUGGESTED_MATCHES" | cut -f2 | awk '!seen[$0]++' | LC_ALL=C paste -sd, -)
   TEAM_NAMES=$(echo "$SUGGESTED_MATCHES" | cut -f1 | awk '!seen[$0]++' | LC_ALL=C paste -sd, -)
   echo "suggest=true agents=$AGENT_NAMES teams=$TEAM_NAMES type=$AGENT_TYPE project=$PROJECT_PATH available_teams=${ALL_TEAMS:-none}"
+  _agmsg_whoami_print_alias_note "$TEAM_NAMES"
   exit 0
 fi
 
-# EXACT_MATCHES from identities.sh is "team\tagent" per line.
+# EXACT_MATCHES from identities.sh is "team\tagent" per line, the real
+# team directory -- used as-is, unaliased, in every machine field below.
 TEAM_NAMES=$(echo "$EXACT_MATCHES" | cut -f1 | awk '!seen[$0]++' | LC_ALL=C paste -sd, -)
 AGENT_NAMES=$(echo "$EXACT_MATCHES" | cut -f2 | awk '!seen[$0]++' | LC_ALL=C paste -sd, -)
 AGENT_COUNT=$(echo "$EXACT_MATCHES" | cut -f2 | sort -u | wc -l | tr -d ' ')
@@ -134,3 +167,4 @@ if [ "$AGENT_COUNT" -eq 1 ]; then
 else
   echo "multiple=true agents=$AGENT_NAMES teams=$TEAM_NAMES type=$AGENT_TYPE project=$PROJECT_PATH"
 fi
+_agmsg_whoami_print_alias_note "$TEAM_NAMES"

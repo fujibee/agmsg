@@ -22,6 +22,21 @@ prepare_push() {
   printf '%s\n' "$PREPARE" | storage_sync_prepare_push demo "$SERVER_ID" "$TEAM_ID" 1 "${1:-100}"
 }
 
+@test "sync contract: prepare reads a valid age-v1 record and refuses a key_id with a line break or a non-string" {
+  local ok bad
+  ok='{"type":"sync_prepare","envelope_v":1,"cipher":"age-v1","key_id":"epoch-1","recipients":["age1abc"],"max_blob_bytes":1048576,"allow_new":true}'
+  run bash -c 'source "$1/lib/storage.sh"; agmsg_storage_load; printf "%s\n" "$2" | storage_sync_prepare_push demo "$3" "$4" 1 100' _ "$SCRIPTS" "$ok" "$SERVER_ID" "$TEAM_ID"
+  [ "$status" -eq 0 ]
+  for bad in \
+    '{"type":"sync_prepare","envelope_v":1,"cipher":"age-v1","key_id":"epoch-1\n","recipients":["age1abc"],"max_blob_bytes":1048576,"allow_new":true}' \
+    '{"type":"sync_prepare","envelope_v":1,"cipher":"age-v1","key_id":"epoch\n1","recipients":["age1abc"],"max_blob_bytes":1048576,"allow_new":true}' \
+    '{"type":"sync_prepare","envelope_v":1,"cipher":"age-v1","key_id":"epoch-1\r","recipients":["age1abc"],"max_blob_bytes":1048576,"allow_new":true}' \
+    '{"type":"sync_prepare","envelope_v":1,"cipher":"age-v1","key_id":123,"recipients":["age1abc"],"max_blob_bytes":1048576,"allow_new":true}'; do
+    run bash -c 'source "$1/lib/storage.sh"; agmsg_storage_load; printf "%s\n" "$2" | storage_sync_prepare_push demo "$3" "$4" 1 100' _ "$SCRIPTS" "$bad" "$SERVER_ID" "$TEAM_ID"
+    [ "$status" -eq 13 ] || { printf 'accepted: %s (status %s)\n' "$bad" "$status" >&2; return 1; }
+  done
+}
+
 @test "sync contract: the builtin quote and the forking quote agree on adversarial input (#908)" {
   # storage_sync_apply_pull quotes its eleven per-message fields through
   # _sqlite_sync_lit_into (a bash expansion) where it used to fork
@@ -123,7 +138,7 @@ prepare_push() {
 @test "sync contract: a crash after sealing publishes neither wire nor envelope" {
   storage_send demo alice bob "seal once after recovery" >/dev/null
   export AGMSG_SYNC_TEST_WIRE_LOG="$BATS_TEST_TMPDIR/private-wires.log"
-  export AGMSG_SYNC_REAL_CIPHER_HELPER="$SCRIPTS/internal/sync-cipher.mjs"
+  export AGMSG_SYNC_REAL_CIPHER_HELPER="$SCRIPTS/internal/sync-cipher-cli.mjs"
   export AGMSG_SYNC_CIPHER_HELPER="$BATS_TEST_DIRNAME/fixtures/sync-cipher-capture.mjs"
   export AGMSG_SYNC_TEST_ABORT_AFTER_SEAL=1
   run prepare_push
@@ -266,6 +281,57 @@ prepare_push() {
   [ "$(printf '%s\n' "$result" | jq -s '[.[]|select(.id=="550e8400-e29b-41d4-a716-446655440011" and .status=="corrupt_state")]|length')" -eq 1 ]
   db=$(agmsg_db_path demo)
   [ "$(agmsg_sqlite "$db" "SELECT COUNT(*) FROM sync_conflicts;" | tr -d '\r')" -eq 1 ]
+}
+
+# The acknowledgement of a push can be lost (the reply cut by the bound, the engine stopped after the server
+# stored the message). The row then has no server_seq, and the cursor must not pass the message's own sequence
+# without writing it: the echo of the message in a LATER page is what writes it.
+_echo_page() {  # <server_seq> <candidate json> <status>
+  local page_envelope
+  page_envelope=$(printf '%s\n' "$2" | jq -c '.envelope')
+  jq -nc --argjson envelope "$page_envelope" --arg id "$(printf '%s\n' "$2" | jq -r '.id')" --arg s "$1" --arg st "$3" '
+    {type:"sync_pull_message",server_seq:$s,id:$id,
+     server_received_at:"2026-07-20T13:00:00.000000Z",envelope:$envelope,
+     status:$st,policy_revision:"0",local_security_revision:"0"}
+    + (if $st=="importable" then {projection:{body:"outgoing",created_at:"2026-07-20T13:00:00.000000Z",
+                 from_agent:"alice",to_agent:"bob"}} else {reason:"fixture"} end)'
+}
+
+@test "sync contract: a message pushed without its acknowledgement gets its server_seq from its own echo in a later page" {
+  storage_send demo alice bob "ack lost" >/dev/null
+  local prepared candidate other echo page db
+  prepared=$(prepare_push)
+  candidate=$(printf '%s\n' "$prepared" | jq -c 'select(.type=="sync_push_candidate")')
+  db=$(agmsg_db_path demo)
+  # No acknowledgement. The server stored the message at sequence 5; the first page ends at 4.
+  other=$(jq -nc '
+    {type:"sync_pull_message",server_seq:"4",id:"550e8400-e29b-41d4-a716-446655440077",
+     server_received_at:"2026-07-20T13:00:01.000000Z",
+     envelope:{v:1,cipher:"none",key_id:null,blob:({body:"incoming",created_at:"2026-07-20T13:00:01.000000Z",
+       from_agent:"carol",to_agent:"bob"}|tojson|@base64)},
+     status:"importable",policy_revision:"0",local_security_revision:"0",
+     projection:{body:"incoming",created_at:"2026-07-20T13:00:01.000000Z",from_agent:"carol",to_agent:"bob"}}')
+  printf '%s\n%s\n' "$other" '{"type":"sync_pull_cursor","next_after":"4"}' |
+    storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  [ -z "$(agmsg_sqlite "$db" "SELECT COALESCE(server_seq,'') FROM sync_messages WHERE direction='push';" | tr -d '\r')" ]
+  echo=$(_echo_page 5 "$candidate" importable)
+  printf '%s\n%s\n' "$echo" '{"type":"sync_pull_cursor","next_after":"5"}' |
+    storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  [ "$(agmsg_sqlite "$db" "SELECT server_seq FROM sync_messages WHERE direction='push';" | tr -d '\r')" = 5 ]
+  [ "$(storage_history demo | jq -s '[.[]|select(.body=="ack lost")]|length')" -eq 1 ]
+}
+
+@test "sync contract: an echo that is refused leaves the pushed row without a server_seq, as a quarantine row at that sequence" {
+  storage_send demo alice bob "echo refused" >/dev/null
+  local prepared candidate echo db
+  prepared=$(prepare_push)
+  candidate=$(printf '%s\n' "$prepared" | jq -c 'select(.type=="sync_push_candidate")')
+  db=$(agmsg_db_path demo)
+  echo=$(_echo_page 5 "$candidate" policy_violation)
+  printf '%s\n%s\n' "$echo" '{"type":"sync_pull_cursor","next_after":"5"}' |
+    storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  [ "$(agmsg_sqlite "$db" "SELECT COUNT(*) FROM sync_quarantine WHERE server_seq='5';" | tr -d '\r')" -eq 1 ]
+  [ -z "$(agmsg_sqlite "$db" "SELECT COALESCE(server_seq,'') FROM sync_messages WHERE direction='push';" | tr -d '\r')" ]
 }
 
 @test "sync contract: pull conflicts with an acked mapping before its echo arrives" {
@@ -1053,6 +1119,7 @@ _xl_frontier() { printf '%s\n' "$1" | jq -r --arg m "$2" 'select(.type=="sync_re
   agmsg_sqlite "$db" "UPDATE sync_read_members SET blocked_reason='read-state-limit-exceeded' WHERE member_id='$_xl_bob';
     ALTER TABLE sync_read_members DROP COLUMN blocked_frontier;
     ALTER TABLE sync_read_members DROP COLUMN blocked_limit;
+    DELETE FROM storage_metadata WHERE key='sync_schema_rev';
     UPDATE sync_read_mark SET n=(SELECT n FROM sync_read_dirty WHERE local_team='demo'),
       n_low=(SELECT n_low FROM sync_read_dirty WHERE local_team='demo');" >/dev/null
   # The update: the next cycle adds the columns, sets the stored answer aside, and sends the member.
@@ -1825,8 +1892,9 @@ _longest_argv() {
     WHERE mx.server_instance_id='s' AND mx.remote_team_id='r'
       AND mx.protocol_version=1 AND mx.server_seq='7' AND mx.wire_id<>'w';" |
     grep -q 'USING INDEX sync_messages_server_seq\|USING COVERING INDEX sync_messages_server_seq'
-  # A store whose sync schema predates the index picks it up on the next call.
-  sqlite3 "$db" "DROP INDEX sync_messages_server_seq;"
+  # A store whose sync schema predates the index picks it up on the next call. Such a store carries
+  # an older sync schema revision, or none.
+  sqlite3 "$db" "DROP INDEX sync_messages_server_seq; DELETE FROM storage_metadata WHERE key='sync_schema_rev';"
   prepare_push >/dev/null
   [ "$(sqlite3 "$db" "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='sync_messages_server_seq';" | tr -d '\r')" -eq 1 ]
 }
@@ -2528,6 +2596,67 @@ _1966_cursor_only() {
   [ "$(_1966_sql "SELECT COUNT(*) FROM sync_quarantine;")" -eq 0 ]
 }
 
+# --- start after a position -------------------------------------------------
+
+_candidate_count() {
+  printf '%s\n' "$1" | jq -s '[.[] | select(.type=="sync_push_candidate")] | length'
+}
+
+@test "sync contract: history position is 0 for an empty team and grows with each message" {
+  [ "$(storage_sync_history_position demo)" = 0 ]
+  storage_send demo alice bob "one" >/dev/null
+  first=$(storage_sync_history_position demo)
+  [ "$first" -ge 1 ]
+  storage_send demo alice bob "two" >/dev/null
+  [ "$(storage_sync_history_position demo)" -gt "$first" ]
+}
+
+@test "sync contract: a binding started after a position offers only what came later" {
+  local pos
+  storage_send demo alice bob "old one" >/dev/null
+  storage_send demo alice bob "old two" >/dev/null
+  pos=$(storage_sync_history_position demo)
+  storage_sync_start_after demo "$SERVER_ID" "$TEAM_ID" 1 "$pos"
+  # Non-vacuity: without a start the same store offers both.
+  [ "$(_candidate_count "$(prepare_push)")" -eq 0 ]
+  storage_send demo alice bob "new one" >/dev/null
+  [ "$(_candidate_count "$(prepare_push)")" -eq 1 ]
+}
+
+@test "sync contract: without start-after the same history is offered (the control)" {
+  storage_send demo alice bob "old one" >/dev/null
+  storage_send demo alice bob "old two" >/dev/null
+  [ "$(_candidate_count "$(prepare_push)")" -eq 2 ]
+}
+
+@test "sync contract: start-after is idempotent and never moves back" {
+  local pos
+  storage_send demo alice bob "old" >/dev/null
+  pos=$(storage_sync_history_position demo)
+  storage_sync_start_after demo "$SERVER_ID" "$TEAM_ID" 1 "$pos"
+  storage_send demo alice bob "newer" >/dev/null
+  # A second call with an older position must not bring "old" back into view.
+  storage_sync_start_after demo "$SERVER_ID" "$TEAM_ID" 1 0
+  [ "$(_candidate_count "$(prepare_push)")" -eq 1 ]
+}
+
+@test "sync contract: start-after keeps legacy history out too (the rewind does not undo it)" {
+  _seed_legacy_history
+  local pos
+  pos=$(storage_sync_history_position demo)
+  storage_sync_start_after demo "$SERVER_ID" "$TEAM_ID" 1 "$pos"
+  [ "$(_candidate_count "$(prepare_push)")" -eq 0 ]
+  storage_send demo alice bob "after the start" >/dev/null
+  [ "$(_candidate_count "$(prepare_push)")" -eq 1 ]
+}
+
+@test "sync contract: start-after refuses a position that is not a number" {
+  run storage_sync_start_after demo "$SERVER_ID" "$TEAM_ID" 1 "12;drop"
+  [ "$status" -eq 13 ]
+  run storage_sync_start_after demo "$SERVER_ID" "$TEAM_ID" 1 ""
+  [ "$status" -eq 13 ]
+}
+
 push_fingerprint() {
   storage_sync_push_fingerprint demo "$SERVER_ID" "$TEAM_ID" 1
 }
@@ -2538,7 +2667,7 @@ store_file_stats() {
   local f
   for f in "$@"; do
     if [ -e "$f" ]; then
-      stat -f '%m %z' "$f" 2>/dev/null || stat -c '%Y %s' "$f"
+      stat -c '%Y %s' "$f" 2>/dev/null || stat -f '%m %z' "$f"
     else
       echo "$f absent"
     fi
@@ -2579,4 +2708,163 @@ store_file_stats() {
   [ "$after_ack" != "$after_send" ]
   prepare_push >/dev/null
   [ "$(push_fingerprint | jq -c '.fingerprint')" = "$after_ack" ]
+}
+
+@test "sync contract: reprocess does not offer a row refused for an older key, and still finds the recoverable rows behind a page of them" {
+  local final_ids=() i row page pending
+  page=""
+  for i in 1 2 3; do
+    row=$(jq -nc --arg id "550e8400-e29b-41d4-a716-4466554400a$i" --arg seq "$i" '
+      {type:"sync_pull_message",server_seq:$seq,id:$id,
+       server_received_at:"2026-07-20T13:05:00.000000Z",
+       envelope:{v:1,cipher:"age-v1",key_id:"epoch-1",blob:"YWdl"},
+       status:"policy_violation",reason:"key-older-than-in-force",
+       policy_revision:"0",local_security_revision:"0"}')
+    page="$page$row"$'\n'
+  done
+  # Not in force HERE yet: a change may still be missing, so it stays a candidate.
+  page="$page$(jq -nc '{type:"sync_pull_message",server_seq:"4",id:"550e8400-e29b-41d4-a716-4466554400b4",
+     server_received_at:"2026-07-20T13:05:01.000000Z",
+     envelope:{v:1,cipher:"age-v1",key_id:"epoch-2",blob:"YWdl"},
+     status:"policy_violation",reason:"epoch-not-in-force",
+     policy_revision:"0",local_security_revision:"0"}')"$'\n'
+  page="$page$(jq -nc '{type:"sync_pull_message",server_seq:"5",id:"550e8400-e29b-41d4-a716-4466554400b5",
+     server_received_at:"2026-07-20T13:05:02.000000Z",
+     envelope:{v:1,cipher:"age-v1",key_id:"epoch-2",blob:"YWdl"},
+     status:"pending_key",reason:"age identity missing",
+     policy_revision:"0",local_security_revision:"0"}')"$'\n'
+  page="$page"'{"type":"sync_pull_cursor","next_after":"5"}'
+  printf '%s\n' "$page" | storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  # One row per page: the first page must not be the final-only rows.
+  pending=$(storage_sync_reprocess demo "$SERVER_ID" "$TEAM_ID" 1 1)
+  [ "$(printf '%s\n' "$pending" | jq -sc '[.[]|select(.type=="sync_reprocess_candidate")|.server_seq]')" = '["4"]' ]
+  [ "$(storage_sync_reprocess demo "$SERVER_ID" "$TEAM_ID" 1 100 |
+    jq -sc '[.[]|select(.type=="sync_reprocess_candidate")|.server_seq]')" = '["4","5"]' ]
+}
+
+@test "sync contract: a row marked as older-key can be undone by a new pull of the team that opens it" {
+  local wire=550e8400-e29b-41d4-a716-4466554400c1 marked reopened
+  marked=$(jq -nc --arg id "$wire" '
+    {type:"sync_pull_message",server_seq:"1",id:$id,
+     server_received_at:"2026-07-20T13:05:00.000000Z",
+     envelope:{v:1,cipher:"age-v1",key_id:"epoch-1",blob:"YWdl"},
+     status:"policy_violation",reason:"key-older-than-in-force",
+     policy_revision:"0",local_security_revision:"0"}')
+  printf '%s\n%s\n' "$marked" '{"type":"sync_pull_cursor","next_after":"1"}' |
+    storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  [ "$(storage_sync_reprocess demo "$SERVER_ID" "$TEAM_ID" 1 100 </dev/null |
+    jq -s '[.[]|select(.type=="sync_reprocess_candidate")]|length')" -eq 0 ]
+  # The same wire id read again and now openable: the mark gives way.
+  reopened=$(printf '%s\n' "$marked" | jq -c '
+    .status="importable" | .reason="" |
+    .projection={body:"opened by a new pull",
+      created_at:"2026-07-20T13:05:00.000000Z",from_agent:"alice",to_agent:"bob"}')
+  printf '%s\n%s\n' "$reopened" '{"type":"sync_pull_cursor","next_after":"1"}' |
+    storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  [ "$(storage_history demo | jq -s '[.[]|select(.body=="opened by a new pull")]|length')" -eq 1 ]
+}
+
+@test "sync contract: a row stored before the older-key mark is a candidate once and leaves the blocking count when reprocessing marks it" {
+  local wire=550e8400-e29b-41d4-a716-4466554400d1 old marked count
+  old=$(jq -nc --arg id "$wire" '
+    {type:"sync_pull_message",server_seq:"1",id:$id,
+     server_received_at:"2026-07-20T13:05:00.000000Z",
+     envelope:{v:1,cipher:"age-v1",key_id:"epoch-1",blob:"YWdl"},
+     status:"policy_violation",reason:"envelope key_id violates effective epoch",
+     policy_revision:"0",local_security_revision:"0"}')
+  printf '%s\n%s\n' "$old" '{"type":"sync_pull_cursor","next_after":"1"}' |
+    storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  count=$(storage_sync_reprocess demo "$SERVER_ID" "$TEAM_ID" 1 100 </dev/null |
+    jq -s '[.[]|select(.type=="sync_reprocess_candidate")]|length')
+  [ "$count" -eq 1 ]
+  # Reprocessing evaluates it again; the epochs now say the key is older, so it is marked.
+  marked=$(printf '%s\n' "$old" | jq -c '.reason="key-older-than-in-force"')
+  printf '%s\n%s\n' "$marked" '{"type":"sync_pull_cursor","next_after":"1"}' |
+    storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  count=$(storage_sync_reprocess demo "$SERVER_ID" "$TEAM_ID" 1 100 </dev/null |
+    jq -s '[.[]|select(.type=="sync_reprocess_candidate")]|length')
+  [ "$count" -eq 0 ]
+}
+
+@test "sync contract: a store put back behind the server seals nothing; after reading, the message goes out with the NEW key (two real age keys)" {
+  local vectors="$BATS_TEST_DIRNAME/../docs/spec/vectors/age-v1-vectors.json" old_key new_key behind_out ready_out
+  old_key=$(jq -nc --arg r "$(jq -r '.recipient_sets.team_a.recipient' "$vectors")" '
+    {type:"sync_prepare",envelope_v:1,cipher:"age-v1",key_id:"epoch-1",recipients:[$r],
+     max_blob_bytes:1048576,allow_new:true,server_current_seq:"5"}')
+  new_key=$(jq -nc --arg r "$(jq -r '.recipient_sets.team_b.recipient' "$vectors")" '
+    {type:"sync_prepare",envelope_v:1,cipher:"age-v1",key_id:"epoch-2",recipients:[$r],
+     max_blob_bytes:1048576,allow_new:true,server_current_seq:"5"}')
+  storage_send demo alice bob waiting >/dev/null
+  # Cycle 1: the store was resynced (cursor 0) while the server is at 5. The key in force
+  # on this computer is still the old one, because the change record is in the unread part.
+  behind_out=$(printf '%s\n' "$old_key" | storage_sync_prepare_push demo "$SERVER_ID" "$TEAM_ID" 1 100)
+  [ "$(printf '%s\n' "$behind_out" | jq -s '.[0].behind')" = true ]
+  [ "$(printf '%s\n' "$behind_out" | jq -s '[.[]|select(.type=="sync_push_candidate")]|length')" -eq 0 ]
+  # Between the cycles, look into the store: no sealed row, no reservation.
+  [ "$(agmsg_sqlite "$(agmsg_db_path demo)" "SELECT COUNT(*) FROM sync_messages;" | tr -d "\r")" -eq 0 ]
+  # The read (here: the cursor reaching 5), then cycle 2 with the key now in force.
+  printf '%s\n' '{"type":"sync_pull_cursor","next_after":"5"}' |
+    storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  ready_out=$(printf '%s\n' "$new_key" | storage_sync_prepare_push demo "$SERVER_ID" "$TEAM_ID" 1 100)
+  [ "$(printf '%s\n' "$ready_out" | jq -s '.[0].behind')" = false ]
+  [ "$(printf '%s\n' "$ready_out" | jq -sr '[.[]|select(.type=="sync_push_candidate")]|length')" -eq 1 ]
+  [ "$(printf '%s\n' "$ready_out" | jq -sr '[.[]|select(.type=="sync_push_candidate")][0].envelope.key_id')" = epoch-2 ]
+  [ "$(agmsg_sqlite "$(agmsg_db_path demo)" "SELECT COUNT(*) FROM sync_messages;" | tr -d "\r")" -eq 1 ]
+}
+
+@test "sync contract: a cursor put back between the row selection and the write leaves no reservation" {
+  local input out count db
+  storage_send demo alice bob pending >/dev/null
+  printf '%s\n' '{"type":"sync_pull_cursor","next_after":"3"}' |
+    storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  db="$(agmsg_db_path demo)"
+  PROBE_DB="$db"
+  # The seam: the cursor goes back to 0 right after the rows were selected and before the
+  # sealed rows are written (the bulk id source is the first thing the loop uses).
+  eval "$(declare -f _sqlite_sync_uuid4_bulk | sed '1s/_sqlite_sync_uuid4_bulk/_saved_uuid_bulk/')"
+  _sqlite_sync_uuid4_bulk() {
+    agmsg_sqlite "$PROBE_DB" "UPDATE sync_bindings SET transport_cursor='0' WHERE local_team='demo';"
+    _saved_uuid_bulk "$@"
+  }
+  input="$(jq -nc '{type:"sync_prepare",envelope_v:1,cipher:"none",key_id:null,recipients:[],max_blob_bytes:1048576,allow_new:true,server_current_seq:"3"}')"
+  out="$(printf '%s\n' "$input" | storage_sync_prepare_push demo "$SERVER_ID" "$TEAM_ID" 1 100)"
+  count="$(agmsg_sqlite "$db" "SELECT count(*) FROM sync_messages WHERE local_team='demo' AND direction='push';")"
+  [ "$count" = 0 ]
+  [ "$(printf '%s\n' "$out" | jq -s '[.[]|select(.type=="sync_push_candidate")]|length')" -eq 0 ]
+}
+
+@test "sync contract: reprocess scope=unconfigured offers only rows stored while the sync was not set up, and a row no key opens leaves it once evaluated" {
+  local owed=550e8400-e29b-41d4-a716-446655440040
+  local other=550e8400-e29b-41d4-a716-446655440041
+  local waiting=550e8400-e29b-41d4-a716-446655440042
+  local row page
+  row() { # <seq> <id> <status> <reason>
+    jq -nc --arg seq "$1" --arg id "$2" --arg status "$3" --arg reason "$4" \
+      '{type:"sync_pull_message",server_seq:$seq,id:$id,
+        server_received_at:"2026-07-20T13:05:00.000000Z",
+        envelope:{v:1,cipher:"age-v1",key_id:"epoch-nobody-holds",blob:"YWdl"},
+        status:$status,reason:$reason,policy_revision:"0",local_security_revision:"0"}'
+  }
+  page=$(printf '%s\n%s\n%s\n%s\n' \
+    "$(row 1 "$owed" unsupported_cipher 'age-v1 is not configured')" \
+    "$(row 2 "$other" unsupported_cipher 'some other reason')" \
+    "$(row 3 "$waiting" pending_key 'no key')" \
+    '{"type":"sync_pull_cursor","next_after":"3"}')
+  printf '%s\n' "$page" | storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+
+  # Only the row stored while the sync was not set up is owed.
+  [ "$(storage_sync_reprocess demo "$SERVER_ID" "$TEAM_ID" 1 100 "" unconfigured |
+    jq -sc '[.[]|select(.type=="sync_reprocess_candidate")|.id]')" = "$(jq -nc --arg id "$owed" '[$id]')" ]
+
+  # Evaluated with the sync set up, a row no held key opens is waiting for a key (pending_key),
+  # not "not configured": it leaves the owed scope, so it cannot keep sending waiting.
+  printf '%s\n%s\n' "$(row 1 "$owed" pending_key 'no key')" '{"type":"sync_pull_cursor","next_after":"3"}' |
+    storage_sync_apply_pull demo "$SERVER_ID" "$TEAM_ID" 1 >/dev/null
+  [ "$(storage_sync_reprocess demo "$SERVER_ID" "$TEAM_ID" 1 100 "" unconfigured |
+    jq -s '[.[]|select(.type=="sync_reprocess_candidate")]|length')" -eq 0 ]
+  # It is still a candidate of the key-material scope (unlock), unchanged.
+  [ "$(storage_sync_reprocess demo "$SERVER_ID" "$TEAM_ID" 1 100 |
+    jq -s '[.[]|select(.type=="sync_reprocess_candidate")]|length')" -eq 3 ]
+  # The driver states the scope among its capabilities.
+  [[ "$(storage_describe)" == *reprocess-unconfigured* ]]
 }

@@ -20,7 +20,10 @@ agmsg_daemon_intent_read() {
   local db="$1" ms="$2" expr="$3" out
   [ -f "$db" ] || return 1
   case "$ms" in ''|*[!0-9]*) ms=5000 ;; esac
-  # Read-only: a plain open of a missing or half-written record must not create or change it.
-  out="$(sqlite3 -readonly -cmd ".timeout $ms" "$db" "SELECT $expr FROM daemon_intent;" 2>/dev/null)" || return 2
+  # Read-only without -readonly: a -readonly open cannot recover a live WAL file whose last writer
+  # died uncleanly (see lib/sqlite-output.sh), which would read as "could not be read" here. A
+  # normal open with query_only refuses every write from this connection, and the file is known to
+  # exist (above), so nothing is created.
+  out="$(sqlite3 -batch -cmd ".timeout $ms" "$db" "pragma query_only=1; SELECT $expr FROM daemon_intent;" 2>/dev/null)" || return 2
   printf '%s' "${out//$'\r'/}"
 }

@@ -5,6 +5,10 @@ set -euo pipefail
 #   send.sh <team> <from> <to> <message> [--force]              # body as ONE quoted arg
 #   send.sh <team> <from> <to> --body-file <path> [--force]     # body read from a file
 #   send.sh <team> <from> <to> --body - [--force]               # body read from stdin
+#   ... [--json]      last argument (or before a last --force): stdout is ONE JSON line
+#                     (a body file literally named --json or --force is given as ./--json)
+#                     {"schema_version":1,"id":..,"team":..,"to":..,"on_server":true|false|null};
+#                     everything meant for people goes to stderr. Without --json every byte is as before.
 #
 # --body-file matches poke.sh, for the same reason (#507) AND to close #1101: a caller
 # who learned --body-file from poke used to have send take the literal string
@@ -25,11 +29,24 @@ shift 3
 
 # --force is historically the trailing flag AFTER the body; recognize it only as the
 # last argument, so a --body-file body whose text happens to be "--force" is unaffected.
-FORCE=0
+FORCE=0 JSON=0
+# --json: the last argument, or the one before a last --force (either order is read). A core that
+# does not know it refuses the extra argument below before anything is written.
+if [ "$#" -gt 0 ] && [ "${!#}" = "--json" ]; then
+  JSON=1
+  set -- "${@:1:$#-1}"
+fi
 if [ "$#" -gt 0 ] && [ "${!#}" = "--force" ]; then
   FORCE=1
   set -- "${@:1:$#-1}"
 fi
+if [ "$JSON" -eq 0 ] && [ "$#" -gt 0 ] && [ "${!#}" = "--json" ]; then
+  JSON=1
+  set -- "${@:1:$#-1}"
+fi
+# Where lines meant for people go: stdout as ever, stderr under --json (stdout is then the one JSON line).
+_O=1
+[ "$JSON" -eq 0 ] || _O=2
 
 # Read a body from stdin as bytes. A shell variable cannot hold a NUL, so a body
 # that has one is kept in a file (BODY_NUL_FILE) and the store reads it from
@@ -76,7 +93,27 @@ esac
 [ -n "$BODY" ] || [ -n "$BODY_NUL_FILE" ] || die "the message body is empty — nothing to send"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+# On a Duet container, start agmsgd when it is turned on and not running (lib/duet-life.sh).
+# shellcheck source=lib/duet-life.sh
+. "$SCRIPT_DIR/lib/duet-life.sh" && agmsg_duet_life_support "${SCRIPT_DIR%/scripts}" >&"$_O"
 source "$SCRIPT_DIR/lib/storage.sh"
+# shellcheck disable=SC1091
+source "$SCRIPT_DIR/lib/team-alias.sh"
+agmsg_team_resolve_alias_to_dir "$TEAM"; TEAM="$_AGMSG_TEAM_ALIAS_RESULT"
+# Text only, never --json -- not even on --json's own stderr, which is
+# still the people-facing channel under --json (see _O below) but this
+# command's --json contract is "every byte as before" there too: the one
+# place a human reads "Sent to ... in team X" gets the shown name alongside
+# the real one only outside --json.
+_agmsg_team_said="$TEAM"
+if [ "$JSON" -eq 0 ]; then
+  agmsg_team_display_name "$TEAM"; _agmsg_team_shown="$_AGMSG_TEAM_ALIAS_RESULT"
+  if [ "$_agmsg_team_shown" != "$TEAM" ]; then
+    _agmsg_team_said="$TEAM (called $_agmsg_team_shown)"
+  fi
+fi
+# storage-full-notice.sh is sourced lazily, only once a refusal record's own
+# path tests present with a bare [ -f ] -- see the call sites below.
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/lib/validate.sh"
 # shellcheck disable=SC1091
@@ -94,13 +131,13 @@ agmsg_validate_team_name "$TEAM" || exit 1
 # the send; the common case is one file read.
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/lib/self-name.sh"
-agmsg_self_name_on_action "$TEAM" "$FROM"
+agmsg_self_name_on_action "$TEAM" "$FROM" >&"$_O"
 # And, once and early, fix its own CLI session name by typing /rename into its own
 # pane (self-rename.sh, #1081). Best-effort, never fails the send; opt out with
 # AGMSG_SELF_RENAME=off (or the whole family with AGMSG_SELF_NAME=off).
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/lib/self-rename.sh"
-agmsg_self_rename_on_action "$TEAM" "$FROM"
+agmsg_self_rename_on_action "$TEAM" "$FROM" >&"$_O"
 
 agmsg_storage_load
 DB="$(agmsg_db_path "$TEAM")"
@@ -168,7 +205,152 @@ if [ -n "${_agmsg_send_rc:-}" ]; then
   exit "$_agmsg_send_rc"
 fi
 
-echo "Sent to $TO in team $TEAM"
+# A team that syncs on demand has no engine to carry the message, so one bounded
+# round trip runs here. "On the server" is said only when the server acknowledged
+# it; anything else is said as queued, with the reason, and the message stays
+# stored and goes out with the next round trip.
+if [ -r "$SCRIPT_DIR/lib/fetch-team.sh" ]; then
+  # shellcheck source=scripts/lib/fetch-team.sh
+  . "$SCRIPT_DIR/lib/fetch-team.sh"
+fi
+if declare -F agmsg_team_syncs_on_demand >/dev/null 2>&1 && agmsg_team_syncs_on_demand "$TEAM"; then
+  _agmsg_round_ok=0 _agmsg_total="$(agmsg_fetch_bound AGMSG_SEND_FETCH_SECONDS 10)" _agmsg_t0="$SECONDS" _agmsg_by_agmsgd=0
+  # An always-on host asks agmsgd to bring this one id up (agent role, `deliver`). Its answer is
+  # the server's own acknowledgement of the id; an older agmsgd, or none running, or no answer
+  # in time sends the same id through today's round trip below, inside the same total time.
+  case "$FROM$MSG_ID" in *[!A-Za-z0-9._-]*) _agmsg_plain=0 ;; *) _agmsg_plain=1 ;; esac
+  if [ "$_agmsg_plain" = 1 ] && agmsg_unattended_host && [ -r "$SCRIPT_DIR/internal/agent-request.mjs" ] && command -v node >/dev/null 2>&1; then
+    _agmsg_ans="$(node "$SCRIPT_DIR/internal/agent-request.mjs" "$SCRIPT_DIR/.." "$((_agmsg_total * 1000))" \
+      "{\"type\":\"deliver\",\"team\":\"$TEAM\",\"member\":\"$FROM\",\"id\":\"$MSG_ID\",\"timeout_ms\":$(( (_agmsg_total > 3 ? _agmsg_total - 2 : 1) * 1000 ))}" 2>/dev/null </dev/null)" && _agmsg_ans_rc=0 || _agmsg_ans_rc=$?
+    if [ "$_agmsg_ans_rc" -eq 0 ] && [[ "$_agmsg_ans" == *"\"id\":\"$MSG_ID\""* ]]; then
+      case "$_agmsg_ans" in
+        '{"type":"delivered"'*) _agmsg_by_agmsgd=yes ;;
+        '{"type":"queued"'*) _agmsg_by_agmsgd=no ;;
+        '{"type":"unknown"'*) _agmsg_by_agmsgd=lookup ;;   # the store's own lookup below says the truth
+      esac
+      if [ "$_agmsg_by_agmsgd" = no ] || [ "$_agmsg_by_agmsgd" = lookup ]; then
+        AGMSG_FETCH_REASON=""
+        [[ "$_agmsg_ans" =~ \"reason\":\"([^\"]*)\" ]] && AGMSG_FETCH_REASON="${BASH_REMATCH[1]}"
+        _agmsg_round_ok=1
+      fi
+    fi
+  fi
+  if [ "$_agmsg_by_agmsgd" = 0 ]; then
+    # Same id, looked up before anything is said: agmsgd may have taken it before the answer was lost.
+    _agmsg_left=$((_agmsg_total - (SECONDS - _agmsg_t0)))
+    _agmsg_pre=none
+    if [ "${_agmsg_ans_rc:-0}" -ne 0 ] && declare -F storage_sync_message_on_server >/dev/null 2>&1; then
+      _agmsg_pre="$(storage_sync_message_on_server "$TEAM" "$MSG_ID" 2>/dev/null)" || _agmsg_pre=none
+    fi
+    if [ "$_agmsg_pre" = yes ]; then
+      :   # agmsgd took it before its answer was lost: no second round trip
+    elif [ "$_agmsg_left" -ge 1 ]; then
+      agmsg_fetch_round "$TEAM" "$_agmsg_left" >&"$_O" || _agmsg_round_ok=$?
+    else
+      AGMSG_FETCH_REASON="agmsgd did not answer in time"; _agmsg_round_ok=1
+    fi
+  fi
+  # "On the server" comes from this message's own acknowledgement (a pushed row with a
+  # server sequence), not from the round trip's outcome: a round trip can fail after the
+  # server took the message, and a background round trip's "nothing queued" can predate
+  # this message.
+  # A store without the lookup keeps the round-trip rule; a lookup that failed is said
+  # as unknown, never turned into "on the server".
+  _agmsg_acked=none _agmsg_local_only=0
+  if [ "$_agmsg_by_agmsgd" = yes ]; then
+    _agmsg_acked=yes
+  elif [ "$_agmsg_by_agmsgd" = failed ]; then
+    _agmsg_acked=failed
+  elif declare -F storage_sync_message_on_server >/dev/null 2>&1; then
+    _agmsg_acked="$(storage_sync_message_on_server "$TEAM" "$MSG_ID" 2>/dev/null)" || _agmsg_acked=failed
+    case "$_agmsg_acked" in yes|no) ;; *) _agmsg_acked=failed ;; esac
+  fi
+  if [ "$_agmsg_acked" = yes ] || { [ "$_agmsg_acked" = none ] && [ "$_agmsg_round_ok" -eq 0 ]; }; then
+    echo "Sent to $TO in team $_agmsg_team_said (on the server)" >&"$_O"
+    _agmsg_json_on=true
+  elif [ "$_agmsg_acked" = failed ]; then
+    echo "Stored for $TO in team $TEAM: whether the server has it is unknown (this machine's record of it could not be read). Check history before sending it again." >&"$_O"
+    _agmsg_json_on=null
+    _agmsg_local_only=1
+  else
+    # The round just ran, bounded, and ended without carrying this message --
+    # read the SAME refusal record the round itself would have just written,
+    # rather than only the generic round-trip reason, so a host with no
+    # engine still says WHY in the one case that has its own words for it.
+    _agmsg_storage_full_root="${AGMSG_SYNC_CONNECTION_DIR:-${SCRIPT_DIR%/scripts}}"
+    _agmsg_storage_full_record="$_agmsg_storage_full_root/run/remote-sync.$TEAM.refusal.json"
+    _agmsg_storage_full_json=""
+    if [ -f "$_agmsg_storage_full_record" ] \
+      && . "$SCRIPT_DIR/lib/storage-full-notice.sh" \
+      && _agmsg_storage_full_json="$(storage_full_record "$TEAM" "$_agmsg_storage_full_root")"; then
+      _agmsg_storage_full_detail="$(storage_full_detail_from "$_agmsg_storage_full_json")"
+      if [ -n "$_agmsg_storage_full_detail" ]; then
+        echo "Stored for $TO in team $TEAM: $_agmsg_storage_full_detail" >&"$_O"
+      elif storage_full_is_cloud_from "$_agmsg_storage_full_json"; then
+        echo "Stored for $TO in team $TEAM: Your agmsg cloud storage is full. This message is saved on this computer, not sent yet. It goes out with your next send or inbox check once space is free." >&"$_O"
+      else
+        echo "Stored for $TO in team $TEAM: The storage of this account is full. This message is saved on this computer, not sent yet. It goes out with your next send or inbox check once space is free." >&"$_O"
+      fi
+      _agmsg_json_on=false
+      _agmsg_local_only=1
+    else
+    [ "$_agmsg_round_ok" -ne 0 ] || AGMSG_FETCH_REASON="the round trip that ran did not carry this message"
+    [ -n "$AGMSG_FETCH_REASON" ] || AGMSG_FETCH_REASON="the round trip sent nothing"
+    # The existing engine may be reading a backlog before it can seal this send.
+    # shellcheck source=scripts/lib/read-before-send.sh
+    . "$SCRIPT_DIR/lib/read-before-send.sh"
+    _agmsg_reading="$(agmsg_read_before_send "$TEAM" text)"
+    [ -z "$_agmsg_reading" ] || AGMSG_FETCH_REASON="$_agmsg_reading"
+    if [ "$_agmsg_round_ok" -eq 4 ]; then
+      # The round trip reached the server and is reading the messages this computer missed; the message is
+      # saved here and goes out after that. It goes out by itself only where something keeps syncing (an
+      # unattended host); elsewhere the next send or inbox check carries it (not this command again: that would
+      # store the same text twice).
+      if agmsg_unattended_host; then _agmsg_after="It goes out by itself after that."
+      else _agmsg_after="It goes out with your next send or inbox check."; fi
+      echo "Saved on this computer, not sent yet: it first reads the messages it missed in team \"$TEAM\" (about ${AGMSG_FETCH_BEHIND:-many} to go). $_agmsg_after" >&"$_O"
+    else
+      echo "Stored for $TO in team $TEAM: queued on this machine, not sent yet: $AGMSG_FETCH_REASON" >&"$_O"
+    fi
+    _agmsg_json_on=false
+    _agmsg_local_only=1
+    fi
+  fi
+  # On a Dot a message that may be only here is lost with the container until the next
+  # backup is uploaded: ask for it now (queued, or unknown because the record was unreadable).
+  if [ "${_agmsg_local_only:-0}" = 1 ] && [ -r "$SCRIPT_DIR/lib/duet-backup.sh" ]; then
+    # shellcheck source=lib/duet-backup.sh
+    . "$SCRIPT_DIR/lib/duet-backup.sh"
+    agmsg_dots_terminal_active "$SCRIPT_DIR/.." && agmsg_duet_backup_after "$SCRIPT_DIR/.." >&"$_O"
+  fi
+else
+  # An engine team does not wait for the engine here (unchanged): this says
+  # once, from the last refused push the engine already recorded, not from a
+  # push this call itself attempted.
+  _agmsg_storage_full_root="${AGMSG_SYNC_CONNECTION_DIR:-${SCRIPT_DIR%/scripts}}"
+  _agmsg_storage_full_record="$_agmsg_storage_full_root/run/remote-sync.$TEAM.refusal.json"
+  _agmsg_storage_full_json=""
+  if [ -f "$_agmsg_storage_full_record" ] \
+    && . "$SCRIPT_DIR/lib/storage-full-notice.sh" \
+    && _agmsg_storage_full_json="$(storage_full_record "$TEAM" "$_agmsg_storage_full_root")"; then
+    _agmsg_storage_full_detail="$(storage_full_detail_from "$_agmsg_storage_full_json")"
+    if [ -n "$_agmsg_storage_full_detail" ]; then
+      # The server's own sentence, as it sent it -- never a client guess at
+      # cloud vs self-hosted or at which plan this is, and never a client
+      # line appended after it (same rule as status's line).
+      echo "Stored for $TO in team $TEAM: $_agmsg_storage_full_detail" >&"$_O"
+    elif storage_full_is_cloud_from "$_agmsg_storage_full_json"; then
+      echo "Stored for $TO in team $TEAM: Your agmsg cloud storage is full. This message is saved on this computer, not sent yet. It goes out when space frees up, or right away after an upgrade." >&"$_O"
+    else
+      # No sentence from the server, and either a self-run server or no safe
+      # way to tell -- the neutral form, naming no plan, no console, no
+      # upgrade.
+      echo "Stored for $TO in team $TEAM: The storage of this account is full. This message is saved on this computer, not sent yet. It goes out by itself when space frees up." >&"$_O"
+    fi
+  else
+    echo "Sent to $TO in team $_agmsg_team_said" >&"$_O"
+  fi
+fi
 
 # agmsgd could not reach this recipient's live session for a while (a record in
 # run/down/, scripts/lib/down-notice.sh): the message is stored, and the sender is
@@ -181,14 +363,14 @@ if [ -r "$SCRIPT_DIR/lib/down-notice.sh" ]; then
     if [ "$_dn_component" = agmsgd ]; then
       # agmsgd itself is down (a start that failed, or one that never came back): one line with the
       # command that starts it. Same loop, no new process.
-      echo "Note: agmsgd has been down since $_dn_since ($_dn_reason), so notices and sync wait for it. Start it: $_dn_recovery"
+      echo "Note: agmsgd has been down since $_dn_since ($_dn_reason), so notices and sync wait for it. Start it: $_dn_recovery" >&"$_O"
       continue
     fi
     [ "$_dn_component" = "$_agmsg_seat_key" ] || continue
     # The record's reason already says "messages are stored but not delivered"
     # for doctor and session start; this line says it once, in its own words.
     _dn_reason="${_dn_reason%; messages are stored but not delivered}"
-    echo "Note: $TO is not reachable by agmsgd since $_dn_since, so this message is stored but not delivered yet ($_dn_reason)."
+    echo "Note: $TO is not reachable by agmsgd since $_dn_since, so this message is stored but not delivered yet ($_dn_reason)." >&"$_O"
   done < <(down_notice_list)
 fi
 
@@ -249,10 +431,27 @@ if [ -n "${MSG_ID:-}" ] && [ -f "$TEAM_CONFIG" ]; then
           # is "a failure never turns a successful send into a failed one,
           # and the caller decides how this ends" -- shielding the call is
           # what keeps that true regardless of what happens inside the hook.
-          agmsg_type_on_message "$TEAM" "$FROM" "$TO" "$MSG_ID" "$_AGMSG_MSG_BODY_FILE" || true
+          agmsg_type_on_message "$TEAM" "$FROM" "$TO" "$MSG_ID" "$_AGMSG_MSG_BODY_FILE" >&"$_O" || true
           [ "$_AGMSG_MSG_BODY_FILE" = "$BODY_NUL_FILE" ] || rm -f "$_AGMSG_MSG_BODY_FILE"
         fi
       fi
     done
   fi
+fi
+
+# --json: the one line on stdout. on_server is what the "(on the server)" line says (true), stored here
+# and not there yet (false), or unknown (null); a team that is not on demand (an engine carries it) is
+# asked of api.sh, the same answer a later `api.sh get teams TEAM messages ID` gives, null for a team
+# that is not synced. A failed send never gets here, so it prints no JSON.
+if [ "$JSON" -eq 1 ]; then
+  if [ -z "${_agmsg_json_on:-}" ]; then
+    _agmsg_json_row="$(bash "$SCRIPT_DIR/api.sh" get teams "$TEAM" messages "$MSG_ID" 2>/dev/null || true)"
+    _agmsg_json_on=null _q="'"
+    if [ -n "$_agmsg_json_row" ]; then
+      _agmsg_json_on="$(agmsg_sqlite_mem "SELECT COALESCE(json_type('${_agmsg_json_row//$_q/$_q$_q}', '\$.on_server'), 'null');" 2>/dev/null)" || _agmsg_json_on=null
+      case "$_agmsg_json_on" in true|false|null) ;; *) _agmsg_json_on=null ;; esac
+    fi
+  fi
+  _q="'"
+  agmsg_sqlite_mem "SELECT json_object('schema_version', 1, 'id', '${MSG_ID//$_q/$_q$_q}', 'team', '${TEAM//$_q/$_q$_q}', 'to', '${TO//$_q/$_q$_q}', 'on_server', json('$_agmsg_json_on'));"
 fi

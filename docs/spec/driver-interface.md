@@ -311,6 +311,8 @@ storage_sync_prepare_push <local-team> <server-instance-id> <remote-team-id> <pr
 storage_sync_reconcile_push <local-team> <server-instance-id> <remote-team-id> <protocol-version>
 storage_sync_apply_pull <local-team> <server-instance-id> <remote-team-id> <protocol-version>
 storage_sync_reprocess <local-team> <server-instance-id> <remote-team-id> <protocol-version> <limit> [<page-after>] [<scope>]
+storage_sync_history_position <local-team>
+storage_sync_start_after <local-team> <server-instance-id> <remote-team-id> <protocol-version> <position>
 ```
 
 The extension is optional: a driver without it remains a conforming local-only
@@ -336,8 +338,15 @@ reevaluation without rewinding transport. `<scope>` narrows which quarantine
 statuses are eligible; omitted or empty, it is every status a caller may
 recover with new key material (unchanged since before this argument existed).
 `malformed` narrows it to rows a receiver failed to parse, not a cipher or
-policy outcome -- the set a newer parser alone can revisit. A driver refuses
-an unrecognized scope value rather than treating it as the default. It uses
+policy outcome -- the set a newer parser alone can revisit. `unconfigured`
+narrows it to unsupported-cipher rows whose reason is `age-v1 is not configured`:
+rows a pull stored before the sync was set up, which nothing else reads again.
+A driver that implements it states `reprocess-unconfigured` among the
+`capabilities` of `storage_describe`; the engine asks for the scope only of a
+driver that states it. A driver that does not state it (one written before the
+scope existed) is not asked: the engine goes on as before, and says so once in
+its log. A driver refuses an unrecognized scope value rather than treating it
+as the default. It uses
 the Stage-1 specification's stable
 `(server_seq,wire_id)` keyset page and mandatory `sync_reprocess_page` trailer,
 so one explicit engine invocation reaches every candidate without an early
@@ -429,7 +438,9 @@ Bundled terminal drivers live at `scripts/drivers/terminals/<name>/`,
 mirroring the `types` (agent) axis layout: `terminal.conf` (read-only
 key=value manifest, never sourced) plus `ops.sh` (sourced bash exposing
 `terminal_*` functions — the axis prefix from §1.2). Shipped drivers:
-`herdr`, `tmux`, `plain`, `orca`.
+`herdr`, `tmux`, `plain`, `orca`, and the host terminal `muse` (Meta's hosted
+VM: `where` only, delivery `off`, woken by the runtime hook that
+`scripts/muse-hook.sh` installs; see its README).
 
 `terminal.conf` fields:
 
@@ -439,6 +450,13 @@ key=value manifest, never sourced) plus `ops.sh` (sourced bash exposing
 | `priority` | Lower numeric value is tried first during self-detection (§6.3) |
 | `backend` | One-line human description of what is being addressed |
 | `capabilities` | Space-separated list of operations this driver advertises as functional |
+| `host` | Optional, `1` when the whole machine or container is this terminal (an always-on host), so it is a fact about the install rather than about one pane. Only a `host=1` terminal is recorded in `run/install-terminal`. Pane and desktop-app terminals leave it out and keep per-session detection. |
+| `agent_type` | Optional. The confirmed agent type for a host, read as data by `terminal-record.sh identify --json`. Omit it when the host's type is unknown. Bundled mappings are `muse=muse`, `claude-code-remote=claude-code`, and `grokbot=grok-build`; `dots` leaves it absent. |
+| `delivery_modes` | Optional. Space-separated delivery modes this terminal can carry (`monitor turn both agmsgd off`). Absent means all of them, so a terminal that does not declare it behaves as before. What can be chosen for a seat is the intersection of this list and the type's own `delivery_modes=`; `off` is always allowed. |
+
+`terminal-record.sh identify --json` uses the same `agmsg_host_identify` answer as host setup and prints one object, for example `{"schema_version":1,"host":"muse","agent_type":"muse"}`. A host with no `agent_type` reports `null`; `plain` uses the existing CLI detector and reports `null` when that detector only supplies its default. `--write` combines with `--json` in either order and applies the usual record reconciliation before printing. Without `--json`, the existing `host: ...` line is unchanged.
+
+`delivery_modes` is read, with the type's list, by `delivery.sh set`, `agmsg delivery` and `agmsg delivery modes`. The terminal comes from the install-level record `run/install-terminal` (one line, mode 0600), written once by `install.sh` or, if install found nothing, by the first `join.sh`, and only for a `host=1` terminal; with no record it is detected from the live environment and the output says which (`recorded` or `detected`). `where.sh` and `delivery.sh status` report a disagreement between the record and the live environment (`mismatch=recorded:<terminal>,live:<terminal>`) and never switch to the live answer. A mode outside the intersection is refused with a stated error naming the terminal, the mode and what is allowed.
 
 Example (`tmux/terminal.conf`):
 

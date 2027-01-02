@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { EventEmitter } from 'node:events';
+import { EventEmitter, once } from 'node:events';
 import { DatabaseSync } from 'node:sqlite';
 import { readUnreadSnapshot } from '../scripts/daemon/channels/codex-queue-store.mjs';
 
@@ -476,45 +476,60 @@ test('real unread snapshots suppress already-notified messages without marking t
   await channel.stop();
 });
 
-test('a Unix socket recreated at the same recorded path is used again', { skip: process.platform === 'win32', timeout: 5000 }, async (t) => {
+test('a Unix socket recreated at the same recorded path is used again', { skip: process.platform === 'win32' }, async (t) => {
   const { state } = channelFixture(t);
   state.socket = path.join(state.options.installRoot, 'seat.sock');
-  const received = new EventEmitter();
+  const connections = new Set();
   let server;
   const listen = async () => {
     server = createServer((connection) => {
-      connection.resume();
-      connection.on('end', () => received.emit('message'));
+      connections.add(connection);
+      connection.once('close', () => connections.delete(connection));
     });
-    await new Promise((resolve, reject) => { server.once('error', reject); server.listen(state.socket, resolve); });
+    const listening = once(server, 'listening');
+    server.listen(state.socket);
+    await listening;
+  };
+  const notice = async () => {
+    const [connection] = await once(server, 'connection');
+    // Subscribe to both before draining: an early close/error cannot be lost.
+    const finished = Promise.all([once(connection, 'end'), once(connection, 'close')]);
+    connection.resume();
+    await finished;
   };
   const close = async () => {
-    if (server?.listening) await new Promise((resolve) => server.close(resolve));
+    for (const connection of connections) connection.destroy();
+    if (server?.listening) {
+      const closed = once(server, 'close');
+      server.close();
+      await closed;
+    }
   };
   const channel = createClaudeCodeQueueChannel({ ...state.options,
     socketAlive: checkSocketOwnership,
     send: async (options) => { state.sent += 1; return sendClaudeCodeMessage(options); },
   });
+  const cleanup = async () => { await channel.stop(); await close(); };
+  t.after(cleanup);
   try {
     await channel.pollOnce();
     assert.equal(state.sent, 0);
     await listen();
-    let notice = new Promise((resolve) => received.once('message', resolve));
+    let delivered = notice();
     await channel.pollOnce();
-    await notice;
+    await delivered;
     assert.equal(state.sent, 1);
     await close();
     state.sequence += 1;
     await channel.pollOnce();
     assert.equal(state.sent, 1);
     await listen();
-    notice = new Promise((resolve) => received.once('message', resolve));
+    delivered = notice();
     await channel.pollOnce();
-    await notice;
+    await delivered;
     assert.equal(state.sent, 2);
   } finally {
-    await channel.stop();
-    await close();
+    await cleanup();
   }
 });
 

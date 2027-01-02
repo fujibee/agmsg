@@ -43,11 +43,11 @@ write_node_launcher_fixtures() {
   printf '// stub node launcher fixture\n' > "$nd/nodetype-launcher.mjs"
 }
 
-@test "type-registry: known_types lists the thirteen built-ins" {
+@test "type-registry: known_types lists the fourteen built-ins" {
   run env -i PATH="$PATH" bash -c \
     "source '$SCRIPTS/lib/type-registry.sh'; agmsg_known_types | sort -u | paste -sd, -"
   [ "$status" -eq 0 ]
-  [ "$output" = "agmsg-app,antigravity,app-addon,claude-code,codex,copilot,cursor,devin,ext-tool,gemini,grok-build,hermes,opencode" ]
+  [ "$output" = "agmsg-app,antigravity,app-addon,claude-code,codex,copilot,cursor,devin,ext-tool,gemini,grok-build,hermes,muse,opencode" ]
 }
 
 @test "type-registry: sourcing alone does not compute the renderable-types list (#631)" {
@@ -133,6 +133,7 @@ write_node_launcher_fixtures() {
   grep -Fq "Program Files\\Git\\bin\\bash.exe" "$(render_type codex)"
   grep -Fq 'Ensure monitor is running first' "$(render_type claude-code)"
   grep -Fq 'hermes is not spawnable' "$(render_type hermes)"
+  grep -Fq 'muse is not spawnable' "$(render_type muse)"
   grep -Fq 'Grok Build' "$(render_type grok-build)"
   grep -Fq 'OpenCode monitor' "$(render_type opencode)"
 }
@@ -298,7 +299,7 @@ EOF
   done <<<"$renderable_types"
 }
 
-@test "type-registry: spawnable set is exactly eight of the thirteen built-ins (#277, #279)" {
+@test "type-registry: spawnable set is exactly eight of the fourteen built-ins (#277, #279)" {
   # hermes and devin deliberately stay out (#279): no known CLI mode starts them
   # interactive with a seeded initial prompt. agmsg-app and app-addon also stay out: they
   # are members of the desktop app (spawnable=no), not spawnable agent types.
@@ -501,7 +502,7 @@ EOF
   # join.sh and spawn.sh must be fully data-driven; whoami.sh is allowed only its
   # default fallback (echo "claude-code"). Any other type literal on a non-comment
   # line is a re-introduced per-type branch.
-  local types='claude-code|codex|gemini|antigravity|copilot|opencode|hermes'
+  local types='claude-code|codex|gemini|antigravity|copilot|opencode|hermes|muse'
   for f in join.sh spawn.sh; do
     run bash -c "sed 's/#.*//' '$SCRIPTS/$f' | grep -nE '$types' || true"
     [ -z "$output" ] || { echo "hardcoded type literal in $f:"; echo "$output"; false; }

@@ -15,12 +15,20 @@
 #   14  the loaded storage driver has no such operation
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+# Node passes native paths on Windows (`\` separators). Only paths that start
+# with a drive letter or are UNC get normalized; no extra process is started.
+SCRIPT_DIR="$(_d="$0"; case "$_d" in ([A-Za-z]:[\\/]*|\\\\*) _d="${_d//\\//}" ;; esac; case "$_d" in (*/*) _d="${_d%/*}"; [ -n "$_d" ] || _d=/ ;; (*) _d=. ;; esac; cd "$_d" && pwd)"
 SKILL_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 export SKILL_DIR
 # shellcheck disable=SC1091
 . "$SKILL_DIR/scripts/lib/storage.sh"
 agmsg_storage_load
+# Settle the sqlite3 escape probe in this shell before anything runs in a command
+# substitution: a probe made inside one dies with it and runs again on the next.
+agmsg_sqlite_warm
+# One verb is one short process: a team's partition cannot move under it in a
+# way it could act on, so look each team up once (see storage.sh).
+_AGMSG_PARTITION_PROCESS_CACHE=1
 
 # Every sqlite3 call the driver makes below records how it ended in this file
 # (storage.sh `_agmsg_sqlite_recording`), so a non-zero exit can be told apart
@@ -32,11 +40,20 @@ agmsg_storage_load
 # prepare took the store for 63 s, the next page's `storage_init` waited out the
 # 5 s busy timeout, and the 13 it returned read as "this page cannot be
 # processed" rather than "not now".
-AGMSG_SQLITE_OUTCOME_FILE="$(mktemp)" || exit 1
-export AGMSG_SQLITE_OUTCOME_FILE
-trap 'rm -f "$AGMSG_SQLITE_OUTCOME_FILE"' EXIT
-
 op="${1:-}"; shift || true
+# read-ranges-fingerprint runs every cycle of a quiet team and is one read-only SELECT whose function
+# never returns the statement's status (a failed read answers `null` and exits 0; a refused id exits 13
+# before any statement runs), so there is nothing for the outcome file to tell: it makes none, which is
+# a mktemp and two rm less per cycle. Every other operation, push-fingerprint included, makes the file
+# up front exactly as before.
+if [ "$op" = read-ranges-fingerprint ]; then
+  unset AGMSG_SQLITE_OUTCOME_FILE
+else
+  AGMSG_SQLITE_OUTCOME_FILE="$(mktemp)" || exit 1
+  export AGMSG_SQLITE_OUTCOME_FILE
+  trap 'rm -f "$AGMSG_SQLITE_OUTCOME_FILE"' EXIT
+fi
+
 rc=0
 case "$op" in
   capabilities) command -v storage_describe >/dev/null 2>&1 || exit 14
@@ -53,6 +70,20 @@ case "$op" in
              storage_sync_apply_pull "$@" ;;
   reprocess) command -v storage_sync_reprocess >/dev/null 2>&1 || exit 14
              storage_sync_reprocess "$@" ;;
+  final-count) command -v storage_sync_final_count >/dev/null 2>&1 || exit 14
+               storage_sync_final_count "$@" ;;
+  history-position) command -v storage_sync_history_position >/dev/null 2>&1 || exit 14
+                    storage_sync_history_position "$@" ;;
+  history-count) command -v storage_sync_history_count >/dev/null 2>&1 || exit 14
+                 storage_sync_history_count "$@" ;;
+  history-bound) command -v storage_sync_history_bound >/dev/null 2>&1 || exit 14
+                 storage_sync_history_bound "$@" ;;
+  history-range) command -v storage_sync_history_range >/dev/null 2>&1 || exit 14
+                 storage_sync_history_range "$@" ;;
+  queued-count) command -v storage_sync_queued_count >/dev/null 2>&1 || exit 14
+                storage_sync_queued_count "$@" ;;
+  start-after) command -v storage_sync_start_after >/dev/null 2>&1 || exit 14
+               storage_sync_start_after "$@" ;;
   resync-status) command -v storage_sync_resync_status >/dev/null 2>&1 || exit 14
                  storage_sync_resync_status "$@" ;;
   resync) command -v storage_sync_resync >/dev/null 2>&1 || exit 14
@@ -61,17 +92,23 @@ case "$op" in
                 storage_sync_prepare_read_state "$@" ;;
   read-apply) command -v storage_sync_apply_read_state >/dev/null 2>&1 || exit 14
               storage_sync_apply_read_state "$@" ;;
+  read-ranges-prepare) command -v storage_sync_prepare_read_ranges >/dev/null 2>&1 || exit 14
+                       storage_sync_prepare_read_ranges "$@" ;;
+  read-ranges-fingerprint) command -v storage_sync_read_ranges_fingerprint >/dev/null 2>&1 || exit 14
+                           storage_sync_read_ranges_fingerprint "$@" ;;
+  read-ranges-apply) command -v storage_sync_apply_read_ranges >/dev/null 2>&1 || exit 14
+                     storage_sync_apply_read_ranges "$@" ;;
   read-block) command -v storage_sync_block_read_state >/dev/null 2>&1 || exit 14
               storage_sync_block_read_state "$@" ;;
   read-unblock) command -v storage_sync_unblock_read_state >/dev/null 2>&1 || exit 14
                 storage_sync_unblock_read_state "$@" ;;
-  *) echo "usage: storage-sync-driver.sh capabilities|prepare|push-fingerprint|reconcile|apply|reprocess|resync-status|resync|read-prepare|read-apply|read-block|read-unblock ..." >&2; exit 2 ;;
+  *) echo "usage: storage-sync-driver.sh capabilities|prepare|push-fingerprint|reconcile|apply|reprocess|history-position|history-bound|history-range|queued-count|start-after|resync-status|resync|read-prepare|read-apply|read-ranges-fingerprint|read-ranges-prepare|read-ranges-apply|read-block|read-unblock ..." >&2; exit 2 ;;
 esac || rc=$?
 
 # The operation failed and its last statement was the one that ran out of busy
 # timeout: say so, on top of whatever the driver already said about the site,
 # and exit 11 so the caller can tell this from a check that failed.
-if [ "$rc" -ne 0 ] && [ "$(cat "$AGMSG_SQLITE_OUTCOME_FILE" 2>/dev/null)" = busy ]; then
+if [ "$rc" -ne 0 ] && [ -n "${AGMSG_SQLITE_OUTCOME_FILE:-}" ] && [ "$(cat "$AGMSG_SQLITE_OUTCOME_FILE" 2>/dev/null)" = busy ]; then
   printf 'agmsg: sqlite-sync: %s: the store is busy -- another writer held it past the %sms busy timeout (SQLITE_BUSY); this is not a failed check, the same call succeeds once that writer is done\n' \
     "$op" "${AGMSG_BUSY_TIMEOUT:-5000}" >&2
   rm -f "$AGMSG_SQLITE_OUTCOME_FILE"
@@ -90,5 +127,9 @@ fi
 # sqlite-sync.sh functions on their own, without this driver process (and,
 # inside this one process, by `_agmsg_sqlite_recording`'s outcome write
 # itself needing the file to still exist for the busy check above).
+# No file was made (read-ranges-fingerprint): nothing to remove.
+[ -n "${AGMSG_SQLITE_OUTCOME_FILE:-}" ] || exit "$rc"
+# One rm, not two, for push-fingerprint: it never replaces the EXIT trap, so the trap is the removal.
+[ "$op" != push-fingerprint ] || exit "$rc"
 rm -f "$AGMSG_SQLITE_OUTCOME_FILE"
 exit "$rc"

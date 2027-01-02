@@ -45,6 +45,11 @@ _jsonl_now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 # Unset is a loud failure, not a silent wrong store: agmsg_db_path rejects an
 # empty selector.
 _JSONL_TEAM=""
+
+# One read-only scan per selected log, including imported local events.
+storage_team_counts() {
+  python3 "$_JSONL_DRIVER_DIR/team-counts.py" jsonl "$(agmsg_storage_dir)"
+}
 _jsonl_log() { printf '%s\n' "$(dirname "$(agmsg_db_path "$_JSONL_TEAM")")/events.jsonl"; }
 _jsonl_read_cursors() {
   local log; log="$(_jsonl_log)"
@@ -147,7 +152,7 @@ storage_describe() {
   printf 'name=jsonl\n'
   printf 'backend=append-only JSONL event log (jq; duckdb opt-in accelerator)\n'
   [ -z "${1-}" ] || printf 'log=%s\n' "$(_jsonl_log)"
-  if _jsonl_sync_available; then printf 'capabilities=stage1-sync\n'; fi
+  if _jsonl_sync_available; then printf 'capabilities=stage1-sync,reprocess-unconfigured\n'; fi
 }
 
 storage_init() {
@@ -205,6 +210,16 @@ storage_sync_reprocess() {
   _JSONL_TEAM="$1"
   _jsonl_init_file || return 13
   _jsonl_with_lock _jsonl_sync_exec_locked reprocess "$@"
+}
+
+# Read only, like a look at status must be: it never creates the log or the read-cursor
+# file and never runs the read-cursor migration (those belong to a writer). No log is a
+# count of 0.
+storage_sync_final_count() {
+  _JSONL_TEAM="$1"
+  local log; log="$(_jsonl_log)" || return 13
+  if [ ! -f "$log" ]; then printf '%s\n' '{"type":"sync_final_count","count":0}'; return 0; fi
+  _jsonl_with_lock _jsonl_sync_exec_locked final-count "$@"
 }
 
 # --- contract: messages -----------------------------------------------------

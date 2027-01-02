@@ -33,7 +33,7 @@ setup() {
   mkdir -p "$TEST_SKILL_DIR/run"
 }
 
-teardown() { teardown_test_env; }
+teardown() { kill_fake_engine; teardown_test_env; }
 
 # What the engine writes when the server refuses. Written here rather than by
 # running the engine: this file is about what READS it.
@@ -56,6 +56,57 @@ write_refusal() {
   refute grep -qi 'upgrade' <<<"$output"
   refute grep -qi 'billing' <<<"$output"
   refute grep -qi 'plan' <<<"$output"
+}
+
+# Re-point the binding at an address that carries a path, the form an earlier credential
+# scheme stored.
+bind_old_scheme() {
+  local cfg="$TEST_SKILL_DIR/teams/testteam/config.json" escaped updated
+  escaped="$(sed "s/'/''/g" "$cfg")"
+  updated="$(sqlite_mem "SELECT json_set('$escaped', '\$.remote_binding.endpoint', 'https://sync.example.test/t/oldcapability');")"
+  printf '%s\n' "$updated" > "$cfg"
+}
+
+@test "status: a 404 on an old-scheme binding says this machine must be approved again, with the command" {
+  bind_old_scheme
+  write_refusal 404 unknown-error
+  run bash "$SCRIPTS/remote.sh" status testteam
+  [ "$status" -eq 0 ]
+  printf '%s' "$output" | grep -q 'refused: the server answered 404'
+  printf '%s' "$output" | grep -q 'approved again on that server: remote.sh reapprove testteam'
+  refute grep -q 'oldcapability' <<<"$output"
+}
+
+@test "status: a device approved at another server does not hide the need to approve again here" {
+  bind_old_scheme
+  write_refusal 404 unknown-error
+  mkdir -p "$TEST_SKILL_DIR/run/device"
+  printf '{}\n' > "$TEST_SKILL_DIR/run/device/device.json"
+  cat > "$TEST_SKILL_DIR/stub-device-token.mjs" <<'JS'
+process.stdout.write(JSON.stringify({ device_id: null, token_valid_until: null, state: 'ok', origin: process.argv[3] }));
+JS
+  AGMSG_DEVICE_TOKEN_MODULE="$TEST_SKILL_DIR/stub-device-token.mjs" run bash "$SCRIPTS/remote.sh" status testteam
+  printf '%s' "$output" | grep -q 'remote.sh reapprove testteam'
+}
+
+@test "status: an approved device at this server means the 404 line is left as the server said it" {
+  bind_old_scheme
+  write_refusal 404 unknown-error
+  mkdir -p "$TEST_SKILL_DIR/run/device"
+  printf '{}\n' > "$TEST_SKILL_DIR/run/device/device.json"
+  cat > "$TEST_SKILL_DIR/stub-device-token.mjs" <<'JS'
+process.stdout.write(JSON.stringify({ device_id: 'dev-1', token_valid_until: null, state: 'ok', origin: process.argv[3] }));
+JS
+  AGMSG_DEVICE_TOKEN_MODULE="$TEST_SKILL_DIR/stub-device-token.mjs" run bash "$SCRIPTS/remote.sh" status testteam
+  printf '%s' "$output" | grep -q 'refused: the server answered 404'
+  refute grep -q 'must be approved again' <<<"$output"
+}
+
+@test "status: a 404 on a binding that holds only the server address keeps the plain refusal line" {
+  write_refusal 404 unknown-error
+  run bash "$SCRIPTS/remote.sh" status testteam
+  printf '%s' "$output" | grep -q 'refused: the server answered 404'
+  refute grep -q 'reapprove' <<<"$output"
 }
 
 @test "status repeats a status this protocol never enumerated" {
@@ -219,4 +270,118 @@ write_engine_start() {
   [ "$status" -eq 0 ]
   printf '%s' "$output" | grep -q 'engine stopped'
   refute grep -q 'last fatal' <<<"$output"
+}
+
+# A 429 is not a refusal: the server asked this machine to slow down, and the engine asks again by itself.
+write_rate_limit() {
+  printf '%s\n' "{\"type\":\"sync_refusal\",\"status\":429,\"code\":\"rate_limited\",\"at\":\"2026-12-05T00:00:00.000Z\",${1-\"retry_at\":\"2026-12-05T00:00:30.000Z\",}\"endpoint_host\":\"sync.example.test\"}" \
+    > "$TEST_SKILL_DIR/run/remote-sync.testteam.refusal.json"
+}
+
+# Not a refusal either: the engine records this beside a SUCCESSFUL cycle
+# (runLoop writes it after recordCycleCall, not through isRefusal), so queued
+# messages still go out, pulling and read-state still ran this round.
+write_storage_full() {
+  local digest
+  digest="$(printf '%s' "https://sync.example.test" | shasum -a 256 | cut -d' ' -f1)"
+  printf '%s\n' "{\"type\":\"sync_refusal\",\"status\":413,\"code\":\"over_capacity\",\"at\":\"$(date -u +%Y-%m-%dT%H:%M:%S.000Z)\",\"endpoint_host\":\"sync.example.test\",\"endpoint_sha256\":\"$digest\",\"team_id\":\"testteam\",\"remote_team_id\":\"018f0000-0000-7000-8000-000000000002\",\"server_instance_id\":\"018f0000-0000-7000-8000-000000000001\",\"detail\":\"${1-The team holds 100 of 100 messages.}\"}" \
+    > "$TEST_SKILL_DIR/run/remote-sync.testteam.refusal.json"
+}
+
+# A still-alive pid in the engine's own pidfile, with a command line the
+# engine-status reader accepts as this team's real engine: it matches by
+# substring on the path to remote-sync.mjs AND the cmdline ENDING in
+# "run --team testteam" (see _remote_sync_engine_status), so a bare `sleep`
+# is read as "stale -- foreign process" and `sleep 100`'s own trailing "100"
+# would break the end-match too. `exec -a` sets argv[0] to the fake name;
+# `cat` with no arguments of its own (blocked forever on its own unread
+# stdin pipe) leaves nothing trailing after it.
+write_running_engine() {
+  exec -a "fake-engine $SCRIPTS/internal/remote-sync.mjs run --team testteam" \
+    yes >/dev/null &
+  FAKE_ENGINE_PID=$!
+  printf '%s' "$FAKE_ENGINE_PID" > "$TEST_SKILL_DIR/run/remote-sync.testteam.pid"
+}
+kill_fake_engine() {
+  [ -z "${FAKE_ENGINE_PID:-}" ] || kill "$FAKE_ENGINE_PID" 2>/dev/null || true
+}
+
+@test "status: over_capacity says storage is full with the server's own sentence, not that the server refused" {
+  write_storage_full
+  write_running_engine
+  run bash "$SCRIPTS/remote.sh" status testteam
+  [ "$status" -eq 0 ]
+  printf '%s' "$output" | grep -q 'storage is full: The team holds 100 of 100 messages.$'
+  refute grep -q 'refused: the server answered 413' <<<"$output"
+}
+
+@test "status: over_capacity is not shown once the engine has stopped -- the record must not outlive the fault" {
+  write_storage_full
+  # No pidfile: engine_state reads as stopped.
+  run bash "$SCRIPTS/remote.sh" status testteam
+  [ "$status" -eq 0 ]
+  refute grep -q 'storage is full' <<<"$output"
+  refute grep -q 'refused: the server answered 413' <<<"$output"
+}
+
+@test "status: over_capacity is not shown once the team has moved to a different server -- the record must not outlive the fault" {
+  write_storage_full
+  write_running_engine
+  # Re-bind the same team to a different host without updating the refusal
+  # record -- the engine would write a fresh one (or none) against the NEW
+  # server on its very next cycle, but status must not say "full" about a
+  # server this team no longer asks.
+  local cfg="$TEST_SKILL_DIR/teams/testteam/config.json" escaped updated
+  escaped="$(sed "s/'/''/g" "$cfg")"
+  updated="$(sqlite_mem "SELECT json_set('$escaped', '\$.remote_binding.endpoint', 'https://sync.other.test');")"
+  printf '%s\n' "$updated" > "$cfg"
+  run bash "$SCRIPTS/remote.sh" status testteam
+  [ "$status" -eq 0 ]
+  refute grep -q 'storage is full' <<<"$output"
+  refute grep -q 'refused: the server answered 413' <<<"$output"
+}
+
+@test "status: over_capacity is not shown once the team rebinds to a new server instance at the SAME host -- the host check alone would miss this" {
+  write_storage_full
+  write_running_engine
+  local cfg="$TEST_SKILL_DIR/teams/testteam/config.json" escaped updated
+  escaped="$(sed "s/'/''/g" "$cfg")"
+  updated="$(sqlite_mem "SELECT json_set('$escaped', '\$.remote_binding.server_instance_id', '018f0000-0000-7000-8000-000000000099');")"
+  printf '%s\n' "$updated" > "$cfg"
+  run bash "$SCRIPTS/remote.sh" status testteam
+  [ "$status" -eq 0 ]
+  refute grep -q 'storage is full' <<<"$output"
+}
+
+@test "status: over_capacity with no detail still says storage is full" {
+  write_storage_full ""
+  write_running_engine
+  run bash "$SCRIPTS/remote.sh" status testteam
+  [ "$status" -eq 0 ]
+  printf '%s' "$output" | grep -q 'storage is full$'
+}
+
+@test "status: a 429 says rate limited and when the engine asks again, not that the server refused" {
+  write_rate_limit
+  run bash "$SCRIPTS/remote.sh" status testteam
+  [ "$status" -eq 0 ]
+  printf '%s' "$output" | grep -q 'rate limited by the server, retrying at 2026-12-05T00:00:30.000Z; queued messages are kept'
+  refute grep -q 'refused: the server answered 429' <<<"$output"
+}
+
+@test "status: a 429 record with no time says retrying shortly, and shows no unsafe time" {
+  write_rate_limit ""
+  run bash "$SCRIPTS/remote.sh" status testteam
+  printf '%s' "$output" | grep -q 'rate limited by the server, retrying shortly'
+  write_rate_limit '"retry_at":"$(touch /tmp/x)",'
+  run bash "$SCRIPTS/remote.sh" status testteam
+  printf '%s' "$output" | grep -q 'rate limited by the server, retrying shortly'
+  refute grep -q 'touch' <<<"$output"
+}
+
+@test "status: a legacy unowned escrow-pending file cannot claim a current key failure" {
+  printf '%s\n' '{"type":"escrow_publish_pending","attempts":2,"at":"2026-12-05T00:00:00.000Z","retry_at":"2026-12-05T00:02:00.000Z"}' \
+    > "$TEST_SKILL_DIR/run/remote-sync.testteam.escrow-pending.json"
+  run bash "$SCRIPTS/remote.sh" status testteam
+  refute grep -qF "newest team key" <<<"$output"
 }

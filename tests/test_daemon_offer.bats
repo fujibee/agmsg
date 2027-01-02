@@ -166,3 +166,33 @@ EOF_NODE_STUB
   grep -q 'WINCONV:.*daemon/channels' "$TEST_SKILL_DIR/node-argv-capture.txt"
   [ "$(grep -o 'WINCONV:' "$TEST_SKILL_DIR/node-argv-capture.txt" | wc -l)" -eq 2 ]
 }
+
+# A missing install.db is "never turned on" (off); anything that is there but cannot be read is
+# still said as "could not tell" rather than read as off.
+@test "offer: no install.db at all reads as off, so agmsgd is offered" {
+  rm -f "$TEST_SKILL_DIR/run/install.db"
+  run bash "$SCRIPTS/daemon.sh" offer claude-code
+  [ "$status" -eq 0 ]
+  [ "$output" = "agmsgd=available" ]
+}
+
+@test "offer: an install.db that exists and cannot be read is could-not-tell, never off" {
+  printf 'not a database\n' > "$TEST_SKILL_DIR/run/install.db"
+  run bash "$SCRIPTS/daemon.sh" offer claude-code
+  [ "$status" -eq 0 ]
+  [[ "$output" == "agmsgd=unavailable reason=could not tell whether agmsgd is turned on:"* ]]
+}
+
+@test "offer: an install.db that is a directory is could-not-tell" {
+  rm -f "$TEST_SKILL_DIR/run/install.db"
+  mkdir "$TEST_SKILL_DIR/run/install.db"
+  run bash "$SCRIPTS/daemon.sh" offer claude-code
+  [[ "$output" == "agmsgd=unavailable reason=could not tell whether agmsgd is turned on:"* ]]
+}
+
+@test "offer: an install.db that is a dangling symlink is could-not-tell" {
+  rm -f "$TEST_SKILL_DIR/run/install.db"
+  ln -s "$TEST_SKILL_DIR/run/nowhere.db" "$TEST_SKILL_DIR/run/install.db"
+  run bash "$SCRIPTS/daemon.sh" offer claude-code
+  [[ "$output" == "agmsgd=unavailable reason=could not tell whether agmsgd is turned on:"* ]]
+}

@@ -1,5 +1,51 @@
 #!/usr/bin/env bats
 
+node_job_script() {
+  awk '
+    /^      - name: Run all top-level Node tests$/ { step = 1; next }
+    step && /^        run: \|$/ { body = 1; next }
+    body && /^          / { sub(/^          /, ""); print; next }
+    body { exit }
+  ' "$BATS_TEST_DIRNAME/../.github/workflows/tests.yml"
+}
+
+@test "Node CI rejects an empty glob instead of reporting a passing empty suite" {
+  local tree="$BATS_TEST_TMPDIR/empty" script="$BATS_TEST_TMPDIR/node-job.sh"
+  mkdir -p "$tree/tests"
+  node_job_script > "$script"
+  [ -s "$script" ]
+  cd "$tree"
+  run bash "$script"
+  [ "$status" -eq 1 ]
+  grep -Fq 'tests/*.test.mjs matched no files' <<<"$output"
+}
+
+@test "Node CI runs a new file through the glob and keeps the required summary wired" {
+  local tree="$BATS_TEST_TMPDIR/tree" script="$BATS_TEST_TMPDIR/node-job.sh" node_bin="$BATS_TEST_TMPDIR/bin"
+  mkdir -p "$tree/tests" "$node_bin"
+  printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$@"\n' > "$node_bin/node"
+  chmod +x "$node_bin/node"
+  touch "$tree/tests/first.test.mjs"
+  node_job_script > "$script"
+  [ -s "$script" ]
+  cd "$tree"
+  PATH="$node_bin:$PATH" run bash "$script"
+  [ "$status" -eq 0 ]
+  grep -Fxq -- '--test-concurrency=2' <<<"$output"
+  grep -Fxq tests/first.test.mjs <<<"$output"
+  touch "$tree/tests/new.test.mjs"
+  PATH="$node_bin:$PATH" run bash "$script"
+  [ "$status" -eq 0 ]
+  grep -Fxq tests/new.test.mjs <<<"$output"
+  local workflow="$BATS_TEST_DIRNAME/../.github/workflows/tests.yml"
+  grep -Fq 'needs: [changes, bats-shard, node-unit]' "$workflow"
+  grep -Fq 'RESULT: ${{ needs.node-unit.result }}' "$workflow"
+  local job
+  job="$(sed -n '/^  node-unit:/,/^  # The age-v1 vectors/p' "$workflow")"
+  grep -Fq "if: needs.changes.outputs.docs_only != 'true'" <<<"$job"
+  if grep -Fq 'sync_changed' <<<"$job"; then return 1; fi
+}
+
 @test "remote CI watches the data plane and its sync contracts" {
   local workflow="$BATS_TEST_DIRNAME/../.github/workflows/tests.yml"
 
@@ -15,30 +61,28 @@
   [ "$status" -eq 0 ]
 }
 
-@test "age-v1 CI exercises every age-gated test with pinned tools" {
+@test "age-v1 CI runs every age-gated test in the ubuntu shards with a pinned, digest-checked age" {
   local workflow="$BATS_TEST_DIRNAME/../.github/workflows/tests.yml"
 
   run grep -F 'filippo.io/age/cmd/age-keygen@v1.3.1' "$workflow"
   [ "$status" -eq 0 ]
   run grep -F 'echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"' "$workflow"
   [ "$status" -eq 0 ]
-  run grep -F 'command -v age >/dev/null' "$workflow"
+  # The age-gated tests run in the ubuntu shards, each with its file. What has
+  # to hold is that those shards install the same pinned release, check its
+  # digest, and FAIL rather than skip when it is missing: a skip in a shard
+  # for want of the binary is how 30 tests once ran nowhere. The contract job
+  # no longer runs them a second time.
+  run grep -F 'AGMSG_REQUIRE_AGE: ${{ matrix.os == '"'"'ubuntu-latest'"'"' && '"'"'1'"'"' || '"'"''"'"' }}' "$workflow"
   [ "$status" -eq 0 ]
-  run grep -F 'command -v age-keygen >/dev/null' "$workflow"
+  run grep -F 'Install pinned age (Linux)' "$workflow"
   [ "$status" -eq 0 ]
-
-  # This used to pin a single filtered invocation, which pinned the hole in
-  # place: 31 tests gate on age, the shards skip them for want of the binary,
-  # and naming one file's worth here left 30 running nowhere -- five of them
-  # red. What has to hold is that the set is DISCOVERED, so a new age-gated
-  # file cannot land outside every job.
-  run grep -F "grep -rl 'skip_if_no_age' tests/*.bats" "$workflow"
+  run grep -F 'AGE_SHA256: bdc69c09cbdd6cf8b1f333d372a1f58247b3a33146406333e30c0f26e8f51377' "$workflow"
   [ "$status" -eq 0 ]
-  run grep -F 'bats --print-output-on-failure $files' "$workflow"
+  run grep -F 'sha256sum -c' "$workflow"
   [ "$status" -eq 0 ]
-  # ...and that finding nothing is a failure rather than a quiet pass.
-  run grep -F 'no age-gated test files found' "$workflow"
-  [ "$status" -eq 0 ]
+  run grep -F 'Run every age-gated test' "$workflow"
+  [ "$status" -ne 0 ]
 }
 
 @test "CI: a docs-only skip and a passing suite are not the same green (#798)" {
@@ -162,14 +206,14 @@
   # that the old, unguarded form is gone everywhere -- a partial fix (some
   # jobs updated, one missed) would otherwise still pass a "present somewhere"
   # check.
-  # Eight heavy jobs carry the guard: six also skip on a guides-only diff
+  # Nine heavy jobs carry the guard: seven also skip on a guides-only diff
   # (.github/scripts/guides-only.sh), two never do (the required reporters).
   run bash -c "grep -c 'if: \${{ !cancelled() && github.event.action != .closed. }}' '$workflow'"
   [ "$status" -eq 0 ]
   [ "$output" -eq 2 ]
   run bash -c "grep -c 'if: \${{ !cancelled() && github.event.action != .closed. && (needs.changes.result != .success. || needs.changes.outputs.guides_only != .true.) }}' '$workflow'"
   [ "$status" -eq 0 ]
-  [ "$output" -eq 6 ]
+  [ "$output" -eq 7 ]
   # grep -c exits 1 on a zero count, which is the expected/wanted outcome
   # here, so only $output (not $status) is asserted on this one.
   run bash -c "grep -c 'if: \${{ !cancelled() }}\$' '$workflow'"
@@ -204,9 +248,16 @@
   grep -Fq "runs-on: \${{ (matrix.os == 'macos-latest' && (needs.changes.outputs.docs_only == 'true' || needs.changes.outputs.macos == 'false')) && 'ubuntu-latest' || matrix.os }}" "$workflow"
 }
 
-@test "CI: where macOS runs, the bats gate checks all six macOS shards by name, runner and result" {
+@test "CI: where macOS runs, the bats gate checks all fourteen macOS shards by name, runner and result" {
   local workflow="$BATS_TEST_DIRNAME/../.github/workflows/tests.yml"
   grep -Fq "name: Check that every macOS shard ran on macOS and passed" "$workflow"
   grep -Fq "if: needs.changes.outputs.macos != 'false' && needs.changes.outputs.docs_only != 'true'" "$workflow"
-  grep -Fq 'for shard in 1 2 3 4 5 6; do' "$workflow"
+  grep -Fq 'for shard in 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do' "$workflow"
+  grep -Fq 'n="bats (macos-latest $shard/14)"' "$workflow"
+  grep -Fq "SHARD_TOTALS: '10 14'" "$workflow"
+  grep -Fq '{ os: macos-latest, total: 14 }' "$workflow"
+  grep -Fq "SHARD_TESTS_OVERHEAD_SHARD: \${{ matrix.os == 'macos-latest' && '5' || '0' }}" "$workflow"
+  grep -Fq "SHARD_TESTS_OVERHEAD_SECONDS: \${{ matrix.os == 'macos-latest' && '102' || '0' }}" "$workflow"
+  grep -Fq "SHARD_TESTS_SECONDS_TABLE: \${{ matrix.os == 'macos-latest' && '.github/scripts/bats-file-seconds-macos.tsv' || '.github/scripts/bats-file-seconds.tsv' }}" "$workflow"
+  if grep -Eq 'os: macos-latest, shard: [0-9]+ \}' "$workflow"; then return 1; fi
 }

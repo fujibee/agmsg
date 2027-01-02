@@ -7,7 +7,7 @@ import { promisify } from "node:util";
 import { Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createApp } from "../src/app.js";
-import type { Config } from "../src/config.js";
+import { testConfig } from "./helpers/config.js";
 import { migrate } from "../src/db.js";
 import { postMessages, retainThrough } from "../src/storage.js";
 
@@ -25,13 +25,7 @@ describeDatabase("remote storage HTTP API v1", () => {
   let pool: Pool;
   let app: ReturnType<typeof createApp>;
 
-  const config: Config = {
-    databaseUrl: databaseUrl ?? "",
-    host: "127.0.0.1",
-    port: 8787,
-    logLevel: "silent",
-    retentionMaxLiveMessages: null,
-  };
+  const config = testConfig({ databaseUrl: databaseUrl ?? "", port: 8787 });
 
   let headers: Record<string, string>;
 
@@ -409,6 +403,7 @@ describeDatabase("remote storage HTTP API v1", () => {
       policy_revision: "0",
       effective_from_seq: "1",
       policy_history: [{ policy_revision: "0", effective_from_seq: "1" }],
+      features: ["roster-snapshot", "unlisted-member-read-state", "read-state-ranges"],
     });
 
     const members = await app.inject({
@@ -428,6 +423,224 @@ describeDatabase("remote storage HTTP API v1", () => {
     });
   });
 
+  it("has no roster snapshot until one is written", async () => {
+    const empty = await app.inject({
+      method: "GET",
+      url: "/v1/roster-snapshot",
+      headers,
+    });
+    expect(empty.statusCode).toBe(200);
+    expect(empty.json()).toMatchObject({ sequence: null, epoch: null, blob: null });
+  });
+
+  it("writes and reads back a roster snapshot, and refuses an older one", async () => {
+    const first = await app.inject({
+      method: "POST",
+      url: "/v1/roster-snapshot",
+      headers,
+      payload: { sequence: "5", epoch: 0, blob: "c2VhbGVkLXJvc3Rlci12MQ==" },
+    });
+    expect(first.statusCode).toBe(200);
+    expect(first.headers["cache-control"]).toBe("no-store");
+    expect(first.json()).toMatchObject({ sequence: "5", epoch: 0 });
+
+    const read = await app.inject({
+      method: "GET",
+      url: "/v1/roster-snapshot",
+      headers,
+    });
+    expect(read.statusCode).toBe(200);
+    expect(read.json()).toMatchObject({
+      sequence: "5",
+      epoch: 0,
+      blob: "c2VhbGVkLXJvc3Rlci12MQ==",
+    });
+
+    // The same sequence resent (an at-least-once retry) overwrites in place.
+    const resent = await app.inject({
+      method: "POST",
+      url: "/v1/roster-snapshot",
+      headers,
+      payload: { sequence: "5", epoch: 1, blob: "c2VhbGVkLXJvc3Rlci12MQ==" },
+    });
+    expect(resent.statusCode).toBe(200);
+
+    const olderRejected = await app.inject({
+      method: "POST",
+      url: "/v1/roster-snapshot",
+      headers,
+      payload: { sequence: "4", epoch: 1, blob: "c2VhbGVkLXJvc3Rlci1zdGFsZQ==" },
+    });
+    expect(olderRejected.statusCode).toBe(409);
+    expect(olderRejected.json().error).toMatchObject({
+      code: "roster-snapshot-stale",
+      details: { stored_sequence: "5", rejected_sequence: "4" },
+    });
+
+    // The rejected write must not have replaced the stored one.
+    const unchanged = await app.inject({
+      method: "GET",
+      url: "/v1/roster-snapshot",
+      headers,
+    });
+    expect(unchanged.json()).toMatchObject({ sequence: "5", epoch: 1 });
+
+    const newer = await app.inject({
+      method: "POST",
+      url: "/v1/roster-snapshot",
+      headers,
+      payload: { sequence: "6", epoch: 1, blob: "c2VhbGVkLXJvc3Rlci12Mg==" },
+    });
+    expect(newer.statusCode).toBe(200);
+    const afterNewer = await app.inject({
+      method: "GET",
+      url: "/v1/roster-snapshot",
+      headers,
+    });
+    expect(afterNewer.json()).toMatchObject({ sequence: "6", epoch: 1 });
+  });
+
+  it("isolates roster snapshots across teams", async () => {
+    const otherTeam = "018f3f7e-0000-7000-8000-0000000000b1";
+    await pool.query(`INSERT INTO teams (team_id, team_name) VALUES ($1, 'other-roster-team')`, [otherTeam]);
+    await pool.query(
+      `INSERT INTO team_policy_history (team_id, policy_revision, effective_from_seq,
+         accepted_envelope_versions, write_allowed_ciphers)
+       VALUES ($1, 0, 1, ARRAY[1], ARRAY['none','age-v1']::TEXT[])`,
+      [otherTeam],
+    );
+    const otherHeaders = { ...headers, "agmsg-team-id": otherTeam };
+
+    const otherEmpty = await app.inject({
+      method: "GET",
+      url: "/v1/roster-snapshot",
+      headers: otherHeaders,
+    });
+    expect(otherEmpty.json()).toMatchObject({ sequence: null });
+
+    const write = await app.inject({
+      method: "POST",
+      url: "/v1/roster-snapshot",
+      headers: otherHeaders,
+      payload: { sequence: "1", epoch: 0, blob: "b3RoZXItdGVhbS1yb3N0ZXI=" },
+    });
+    expect(write.statusCode).toBe(200);
+
+    // The other team's write must not be visible under the original team.
+    const original = await app.inject({
+      method: "GET",
+      url: "/v1/roster-snapshot",
+      headers,
+    });
+    expect(original.json()).toMatchObject({ sequence: "6", epoch: 1 });
+
+    const otherRead = await app.inject({
+      method: "GET",
+      url: "/v1/roster-snapshot",
+      headers: otherHeaders,
+    });
+    expect(otherRead.json()).toMatchObject({
+      sequence: "1",
+      epoch: 0,
+      blob: "b3RoZXItdGVhbS1yb3N0ZXI=",
+    });
+  });
+
+  it("stores and returns the maximum wire epoch (0xffffffff)", async () => {
+    const epochTeam = "018f3f7e-0000-7000-8000-0000000000b2";
+    await pool.query(`INSERT INTO teams (team_id, team_name) VALUES ($1, 'epoch-boundary-team')`, [epochTeam]);
+    await pool.query(
+      `INSERT INTO team_policy_history (team_id, policy_revision, effective_from_seq,
+         accepted_envelope_versions, write_allowed_ciphers)
+       VALUES ($1, 0, 1, ARRAY[1], ARRAY['none','age-v1']::TEXT[])`,
+      [epochTeam],
+    );
+    const epochHeaders = { ...headers, "agmsg-team-id": epochTeam };
+
+    // 0xffffffff is the top of the wire's validated epoch range and
+    // overflows a signed 32-bit column; this must round-trip exactly, not
+    // 500 on insert.
+    const atMax = await app.inject({
+      method: "POST",
+      url: "/v1/roster-snapshot",
+      headers: epochHeaders,
+      payload: { sequence: "1", epoch: 0xffffffff, blob: "bWF4LWVwb2No" },
+    });
+    expect(atMax.statusCode).toBe(200);
+    expect(atMax.json()).toMatchObject({ epoch: 0xffffffff });
+
+    const read = await app.inject({
+      method: "GET",
+      url: "/v1/roster-snapshot",
+      headers: epochHeaders,
+    });
+    expect(read.statusCode).toBe(200);
+    expect(read.json()).toMatchObject({ sequence: "1", epoch: 0xffffffff });
+
+    // One past the wire's own max is a validation error, never reaches the DB.
+    const overWireMax = await app.inject({
+      method: "POST",
+      url: "/v1/roster-snapshot",
+      headers: epochHeaders,
+      payload: { sequence: "2", epoch: 0x100000000, blob: "b3Zlci1tYXg=" },
+    });
+    expect(overWireMax.statusCode).toBe(400);
+  });
+
+  it("re-provisioning the same manifest does not wipe a late joiner's read state", async () => {
+    const lateTeam = "018f3f7e-0000-7000-8000-0000000000b3";
+    const lateMember = "018f3f7e-0000-7000-8000-0000000000b4";
+    const retainedMember = "018f3f7e-0000-7000-8000-0000000000b5";
+    await pool.query(`INSERT INTO teams (team_id, team_name) VALUES ($1, 'late-joiner-provision-team')`, [lateTeam]);
+    await pool.query(
+      `INSERT INTO members (team_id, member_id, name) VALUES ($1, $2, 'retained-member')`,
+      [lateTeam, retainedMember],
+    );
+    // The late joiner has read state but, by design, no members row.
+    await pool.query(
+      `INSERT INTO read_frontiers(team_id, member_id, server_seq) VALUES ($1, $2, 3)`,
+      [lateTeam, lateMember],
+    );
+
+    const directory = await mkdtemp(join(tmpdir(), "agmsg-late-joiner-provision-"));
+    const manifestPath = join(directory, "team.json");
+    const connection = new URL(databaseUrl ?? "");
+    connection.searchParams.set("options", `-c search_path=${schema}`);
+    const environment = { ...process.env, DATABASE_URL: connection.toString() };
+    try {
+      await writeFile(
+        manifestPath,
+        JSON.stringify({
+          team_id: lateTeam,
+          team_name: "late-joiner-provision-team",
+          members: [{ member_id: retainedMember, name: "retained-member", registrations: [] }],
+        }),
+      );
+      await execFileAsync(
+        process.execPath,
+        ["node_modules/tsx/dist/cli.mjs", "src/provision.ts", manifestPath],
+        { cwd: process.cwd(), env: environment },
+      );
+
+      const stillThere = await pool.query<{ server_seq: string }>(
+        "SELECT server_seq::text FROM read_frontiers WHERE team_id=$1 AND member_id=$2",
+        [lateTeam, lateMember],
+      );
+      expect(stillThere.rows[0]?.server_seq).toBe("3");
+      // provision migrates first, and the start-time union carried the old
+      // table's frontier into read_ranges.
+      const ranged = await pool.query<{ lo: string; hi: string }>(
+        "SELECT lo::text, hi::text FROM read_ranges WHERE team_id=$1 AND member_id=$2",
+        [lateTeam, lateMember],
+      );
+      expect(ranged.rows).toEqual([{ lo: "0", hi: "3" }]);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+      await pool.query("DELETE FROM read_frontiers WHERE team_id=$1", [lateTeam]);
+      await pool.query("DELETE FROM read_ranges WHERE team_id=$1", [lateTeam]);
+    }
+  });
+
   it("max-merges and paginates composite read state", async () => {
     const exactId = "750e8400-e29b-41d4-a716-446655440002";
     const firstPage = await app.inject({
@@ -435,7 +648,9 @@ describeDatabase("remote storage HTTP API v1", () => {
       url: "/v1/read-state/sync",
       headers,
       payload: {
-        updates: [{ member_id: memberId, server_seq: "1", exact_wire_ids: [exactId] }],
+        // Sequence 1 stays a hole, so the read of sequence 2 comes back as
+        // an exact item above the frontier.
+        updates: [{ member_id: memberId, server_seq: "0", exact_wire_ids: [exactId] }],
         page_after: null,
         page_limit: 1,
       },
@@ -445,7 +660,7 @@ describeDatabase("remote storage HTTP API v1", () => {
     expect(firstPage.json()).toMatchObject({
       min_available_seq: "0",
       current_seq: "2",
-      items: [{ kind: "frontier", member_id: memberId, server_seq: "1" }],
+      items: [{ kind: "frontier", member_id: memberId, server_seq: "0" }],
       next_page_after: { member_id: memberId, kind: "frontier" },
       has_more: true,
     });
@@ -471,7 +686,7 @@ describeDatabase("remote storage HTTP API v1", () => {
       url: "/v1/read-state/sync",
       headers,
       payload: {
-        updates: [{ member_id: memberId, server_seq: "2", exact_wire_ids: [] }],
+        updates: [{ member_id: memberId, server_seq: "1", exact_wire_ids: [] }],
         page_after: null,
         page_limit: 10,
       },
@@ -480,11 +695,12 @@ describeDatabase("remote storage HTTP API v1", () => {
       items: [{ kind: "frontier", member_id: memberId, server_seq: "2" }],
       has_more: false,
     });
-    const exactCount = await pool.query<{ count: string }>(
-      "SELECT COUNT(*)::text AS count FROM read_exact WHERE team_id=$1",
-      [teamId],
+    // Closing the hole at 1 joins the read of 2 into one stored range.
+    const stored = await pool.query<{ lo: string; hi: string }>(
+      "SELECT lo::text, hi::text FROM read_ranges WHERE team_id=$1 AND member_id=$2",
+      [teamId, memberId],
     );
-    expect(exactCount.rows[0]?.count).toBe("0");
+    expect(stored.rows).toEqual([{ lo: "0", hi: "2" }]);
 
     const future = await app.inject({
       method: "POST",
@@ -500,78 +716,90 @@ describeDatabase("remote storage HTTP API v1", () => {
     expect(future.json().error.code).toBe("invalid-request");
   });
 
-  it("attributes a team-wide exact overflow to a causal request member", async () => {
-    const coveredWire = "750e8400-e29b-41d4-a716-446655440008";
-    const causalWire = "750e8400-e29b-41d4-a716-446655440009";
-    const coveredMember = "018f3f7e-0000-7000-8000-000000000098";
-    const causalMember = "018f3f7e-0000-7000-8000-000000000099";
-    const previousSequence = (await pool.query<{ current_seq: string }>(
-      "SELECT current_seq::text FROM teams WHERE team_id=$1", [teamId],
-    )).rows[0]?.current_seq ?? "0";
-    await pool.query("UPDATE teams SET current_seq=GREATEST(current_seq,2) WHERE team_id=$1", [teamId]);
+  it("accepts read state for a member not yet present in members (late joiner)", async () => {
+    const unknownMemberId = "018f3f7e-0000-7000-8000-0000000000aa";
+    const present = await pool.query<{ member_id: string }>(
+      "SELECT member_id::text FROM members WHERE team_id=$1 AND member_id=$2",
+      [teamId, unknownMemberId],
+    );
+    expect(present.rows).toHaveLength(0);
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/read-state/sync",
+      headers,
+      payload: {
+        updates: [
+          { member_id: unknownMemberId, server_seq: "1", exact_wire_ids: [] },
+        ],
+        page_after: null,
+        page_limit: 10,
+      },
+    });
+    expect(response.statusCode).toBe(200);
+
+    const stored = await pool.query<{ hi: string }>(
+      "SELECT hi::text FROM read_ranges WHERE team_id=$1 AND member_id=$2 AND lo=0",
+      [teamId, unknownMemberId],
+    );
+    expect(stored.rows[0]?.hi).toBe("1");
+
+    // This describe block shares one team/pool across tests; later tests
+    // assert exact read-state item lists for this team, so clean up the
+    // state this test introduced rather than leaving it to leak forward.
     await pool.query(
-      `INSERT INTO message_tombstones(team_id,id,original_team_seq,envelope_digest)
-       VALUES($1,$2,1,decode(repeat('00',32),'hex')),
-             ($1,$3,2,decode(repeat('11',32),'hex'))`,
-      [teamId, coveredWire, causalWire],
+      "DELETE FROM read_ranges WHERE team_id=$1 AND member_id=$2",
+      [teamId, unknownMemberId],
     );
-    await pool.query(
-      `INSERT INTO members(team_id, member_id, name)
-       SELECT $1,
-         ('018f3f7e-0000-7000-8000-' || lpad(value::text, 12, '0'))::uuid,
-         'limit-member-' || value::text
-       FROM generate_series(100, 115) AS value`,
-      [teamId],
-    );
-    await pool.query(
-      `INSERT INTO members(team_id,member_id,name) VALUES
-       ($1,$2,'limit-covered-member'),($1,$3,'limit-causal-member')`,
-      [teamId, coveredMember, causalMember],
-    );
-    await pool.query(
-      `INSERT INTO read_exact(team_id, member_id, wire_id)
-       SELECT $1,
-         ('018f3f7e-0000-7000-8000-' ||
-           lpad((100 + ((value - 1) / 4096))::text, 12, '0'))::uuid,
-         ('550e8400-e29b-4000-8000-' || lpad(value::text, 12, '0'))::uuid
-       FROM generate_series(1, 65536) AS value`,
-      [teamId],
-    );
-    const seeded = await pool.query<{ count: string }>(
-      "SELECT COUNT(*)::text AS count FROM read_exact WHERE team_id=$1",
-      [teamId],
-    );
-    expect(seeded.rows[0]?.count).toBe("65536");
-    try {
-      const overflow = await app.inject({
-        method: "POST",
-        url: "/v1/read-state/sync",
-        headers,
-        payload: {
-          updates: [
-            { member_id: coveredMember, server_seq: "1", exact_wire_ids: [coveredWire] },
-            { member_id: causalMember, server_seq: "0", exact_wire_ids: [causalWire] },
-          ],
-          page_after: null,
-          page_limit: 1,
-        },
-      });
-      expect(overflow.statusCode).toBe(409);
-      expect(overflow.json().error).toMatchObject({
-        code: "read-state-limit-exceeded",
-        details: { member_id: causalMember, team_exact_count: "65537" },
-      });
-    } finally {
-      await pool.query(
-        `DELETE FROM members WHERE team_id=$1 AND name LIKE 'limit-%'`,
-        [teamId],
-      );
-      await pool.query(
-        "DELETE FROM message_tombstones WHERE team_id=$1 AND id=ANY($2::uuid[])",
-        [teamId, [coveredWire, causalWire]],
-      );
-      await pool.query("UPDATE teams SET current_seq=$2 WHERE team_id=$1", [teamId, previousSequence]);
+  });
+
+  it("answers for a late joiner only when the client asks for unlisted members", async () => {
+    const lateMemberId = "018f3f7e-0000-7000-8000-0000000000ab";
+    const lateWire = "750e8400-e29b-41d4-a716-446655440002"; // stored at seq 2 in this team
+    const sync = (payload: Record<string, unknown>) =>
+      app.inject({ method: "POST", url: "/v1/read-state/sync", headers, payload });
+
+    const written = await sync({
+      updates: [{ member_id: lateMemberId, server_seq: "0", exact_wire_ids: [lateWire] }],
+      page_after: null,
+      page_limit: 10,
+      include_unlisted_members: true,
+    });
+    expect(written.statusCode).toBe(200);
+    // Another machine, a later cycle, nothing to push: the late joiner's
+    // frontier and exact read come back, so its marks cross machines.
+    const asked = await sync({ updates: [], page_after: null, page_limit: 10, include_unlisted_members: true });
+    expect(asked.statusCode).toBe(200);
+    const askedItems = asked.json().items as Array<Record<string, string>>;
+    expect(askedItems).toEqual(expect.arrayContaining([
+      { kind: "frontier", member_id: lateMemberId, server_seq: "0" },
+      { kind: "exact", member_id: lateMemberId, wire_id: lateWire },
+    ]));
+    expect(askedItems.some((item) => item.member_id === memberId && item.kind === "frontier")).toBe(true);
+
+    // A client that does not ask (every 1.9 client) is never handed a member
+    // id it cannot apply: neither the frontier nor the exact read.
+    for (const payload of [
+      { updates: [], page_after: null, page_limit: 10 },
+      { updates: [], page_after: null, page_limit: 10, include_unlisted_members: false },
+    ]) {
+      const plain = await sync(payload);
+      expect(plain.statusCode).toBe(200);
+      const plainItems = plain.json().items as Array<Record<string, string>>;
+      expect(plainItems.filter((item) => item.member_id === lateMemberId)).toEqual([]);
+      expect(plainItems.some((item) => item.member_id === memberId)).toBe(true);
     }
+
+    // Shared team across tests: leave no read state behind.
+    await pool.query("DELETE FROM read_ranges WHERE team_id=$1 AND member_id=$2", [teamId, lateMemberId]);
+  });
+
+  it("refuses include_unlisted_members that is not a boolean", async () => {
+    const response = await app.inject({
+      method: "POST", url: "/v1/read-state/sync", headers,
+      payload: { updates: [], page_after: null, page_limit: 10, include_unlisted_members: "yes" },
+    });
+    expect(response.statusCode).toBe(400);
   });
 
   it("serializes concurrent writers on the team row", async () => {
@@ -855,6 +1083,11 @@ describeDatabase("remote storage HTTP API v1", () => {
         [provisionTeam, provisionMember],
       );
       expect(preservedReadState.rows[0]?.server_seq).toBe("7");
+      // The provision run migrated first, so the start-time union holds it too.
+      expect((await pool.query(
+        "SELECT lo::text, hi::text FROM read_ranges WHERE team_id=$1 AND member_id=$2",
+        [provisionTeam, provisionMember],
+      )).rows).toEqual([{ lo: "0", hi: "7" }]);
 
       await writeFile(
         manifestPath,
@@ -872,6 +1105,10 @@ describeDatabase("remote storage HTTP API v1", () => {
         [provisionTeam, provisionMember],
       );
       expect(retiredReadState.rows[0]?.count).toBe("0");
+      expect((await pool.query(
+        "SELECT 1 FROM read_ranges WHERE team_id=$1 AND member_id=$2",
+        [provisionTeam, provisionMember],
+      )).rowCount).toBe(0);
 
       await writeFile(
         manifestPath,

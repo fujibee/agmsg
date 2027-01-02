@@ -293,6 +293,14 @@ test('scope decision (2026-11-14): a type with no verified input-box marker gets
   await channel.stop();
 });
 
+test('a hook-woken type gets no nudge and is reported as hook_woken, not as a missing check', async (t) => {
+  const { channel, state } = channelFixture(t, { hookWoken: () => true });
+  await channel.pollOnce();
+  assert.equal(state.poked, 0);
+  assert.deepEqual(seatBrief(channel), { state: 'unaddressable', reason: 'hook_woken' });
+  await channel.stop();
+});
+
 test('a type with poke_delivery=no gets no nudge', async (t) => {
   const { channel, state } = channelFixture(t, { pokeDelivery: () => false });
   await channel.pollOnce();

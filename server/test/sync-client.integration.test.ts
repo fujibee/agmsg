@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -8,7 +8,7 @@ import { promisify } from "node:util";
 import { Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createApp } from "../src/app.js";
-import type { Config } from "../src/config.js";
+import { testConfig } from "./helpers/config.js";
 import { migrate } from "../src/db.js";
 import { envelopeDigest } from "../src/protocol.js";
 import { retainThrough } from "../src/storage.js";
@@ -51,11 +51,7 @@ describeDatabase("Stage-1 polling sync client", () => {
     // from the connect body — the first machine's `connect` below registers
     // the team it owns. Pre-creating it here (the pairing-era assumption) would
     // make that first connect a 409.
-    const config: Config = {
-      databaseUrl: databaseUrl ?? "",
-      host: "127.0.0.1", port: 8787, logLevel: "silent",
-      retentionMaxLiveMessages: null,
-    };
+    const config = testConfig({ databaseUrl: databaseUrl ?? "", port: 8787 });
     app = createApp(pool, config);
     serverUrl = await app.listen({ host: "127.0.0.1", port: 0 });
     root = await mkdtemp(join(tmpdir(), "agmsg-stage1-sync-"));
@@ -217,6 +213,36 @@ storage_list_unread "$2" "$3"`;
       localTeam, agent], { cwd: repositoryRoot, env: environment(store) });
     return result.stdout.trim().split(/\r?\n/u).filter(Boolean).map((line) => JSON.parse(line));
   }
+
+  // `once` has no vitest-default-friendly fast path to fall back on: unlike
+  // the long-running engine's own loop, a one-shot `once` process never
+  // carries an idleCheckpoint across calls (there is nothing to carry it IN
+  // -- main()'s "once" branch calls `cycle()` with no idleCheckpoint/
+  // pendingCheckpoint at all), so #1836's idle-skip can never apply here and
+  // EVERY `once` always runs a real `prepare` -- the ~50-process spawn
+  // between the storage and roster drivers the #1836 comment on the engine
+  // loop describes, even with nothing to push. Measured locally at ~3-4s per
+  // call; under CI's slower/shared runners that occasionally crossed
+  // vitest's 5000ms default (this test calls `once` twice), which is what
+  // made it flake. The other tests below that also drive several real
+  // `once` round trips already carry the same kind of explicit, measured
+  // timeout (20_000/45_000) for the same underlying reason -- this one
+  // never had one.
+  it("a real `once` against the server writes the last-round-trip stamp", async () => {
+    const stamp = join(connectionA, "run", `remote-sync.${localTeam}.cycles.json`);
+    const before = Date.now();
+    await sync(storeA, "once", "--team", localTeam);
+    const written = JSON.parse(await readFile(stamp, "utf8"));
+    expect(written.type).toBe("sync_cycle_stamp");
+    expect(Date.parse(written.last_success_at)).toBeGreaterThanOrEqual(before - 1000);
+    expect(Date.parse(written.first_success_at)).toBeLessThanOrEqual(Date.parse(written.last_success_at));
+    // A later round trip moves the last stamp and keeps the first.
+    await new Promise((done) => setTimeout(done, 20));
+    await sync(storeA, "once", "--team", localTeam);
+    const again = JSON.parse(await readFile(stamp, "utf8"));
+    expect(again.first_success_at).toBe(written.first_success_at);
+    expect(Date.parse(again.last_success_at)).toBeGreaterThan(Date.parse(written.last_success_at));
+  }, 20_000);
 
   it("synchronizes two isolated AGMSG_STORAGE_PATH stores without echo duplicates", async () => {
     await localSend(storeA, "machine-a", "machine-b", "fixture from machine A");

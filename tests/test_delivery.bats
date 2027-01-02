@@ -494,6 +494,50 @@ eperm_pid() {
   [ "${output%%$'\n'*}" = "mode: agmsgd (agmsgd delivers directly to this project's seats that have a recorded destination; no Monitor is started)" ]
 }
 
+# agmsgd turned on and its executor confirmed ready, for the status checks below.
+_status_agmsgd_ready() {
+  mkdir -p "$TEST_SKILL_DIR/run"
+  sqlite3 "$TEST_SKILL_DIR/run/install.db" < "$SCRIPTS/daemon/schema.sql"
+  local boot
+  case "$(uname -s)" in
+    Darwin) boot="$(sysctl -n kern.bootsessionuuid)" ;;
+    Linux) boot="$(tr -d "[:space:]" < /proc/sys/kernel/random/boot_id 2>/dev/null || sed -n "s/^btime //p" /proc/stat)" ;;
+    *) skip 'POSIX beta executor evidence' ;;
+  esac
+  sqlite3 "$TEST_SKILL_DIR/run/install.db" "UPDATE daemon_intent SET desired='on';
+    UPDATE daemon_owner SET state='ready', executor_pid=$$, executor_boot_id='$boot', executor_started_at=strftime('%Y-%m-%dT%H:%M:%fZ','now');"
+}
+
+# A project on agmsgd starts no Monitor, so the Monitor-task paragraph only
+# contradicted the mode line above it.
+@test "delivery status: a Claude Code project on agmsgd gets no Monitor-task note; one on monitor still does" {
+  export SKILL_DIR="$TEST_SKILL_DIR"
+  bash "$SCRIPTS/join.sh" team alice claude-code "$TEST_PROJECT" >/dev/null
+  bash "$SCRIPTS/delivery.sh" set monitor claude-code "$TEST_PROJECT" >/dev/null
+  run bash "$SCRIPTS/delivery.sh" status claude-code "$TEST_PROJECT"
+  grep -qF -- "generic Monitor task" <<<"$output"
+
+  _status_agmsgd_ready
+  printf 'claude-code\t%s\tagmsgd\n' "$(cd "$TEST_PROJECT" && pwd -P)" > "$TEST_SKILL_DIR/run/delivery-choice"
+  run bash "$SCRIPTS/delivery.sh" status claude-code "$TEST_PROJECT"
+  grep -q '^mode: agmsgd' <<<"$output"
+  ! grep -qF -- "generic Monitor task" <<<"$output"
+}
+
+# Under agmsgd a Codex seat with no session is fixed by actas in that session,
+# not by starting Codex through monitor mode.
+@test "delivery status (codex): on agmsgd, a seat with no session points at actas, not monitor mode" {
+  export SKILL_DIR="$TEST_SKILL_DIR"
+  bash "$SCRIPTS/join.sh" team alice codex "$TEST_PROJECT" >/dev/null
+  _status_agmsgd_ready
+  printf 'codex\t%s\tagmsgd\n' "$(cd "$TEST_PROJECT" && pwd -P)" > "$TEST_SKILL_DIR/run/delivery-choice"
+  run bash "$SCRIPTS/delivery.sh" status codex "$TEST_PROJECT"
+  grep -q '^mode: agmsgd' <<<"$output"
+  grep -qF -- "Codex: team/alice has no session recorded, so agmsgd cannot reach it yet" <<<"$output"
+  grep -qF -- "In the Codex session that is alice, run: \$${TEST_SKILL_DIR##*/} actas alice" <<<"$output"
+  ! grep -qF -- "monitor mode" <<<"$output"
+}
+
 # review, 2026-11-20 -- a terminal-poke-only type (e.g. antigravity) is
 # agmsgd-reachable the same way claude-code/codex/grok-build are, just
 # through a different channel. `delivery.sh status` used to report nothing
@@ -4907,6 +4951,9 @@ EOF
 # The direct (hook-started) bridge steps aside while agmsgd delivers Codex
 # notices; every other state keeps it.
 _codex_direct_bridge_run() {   # <desired|none> [delivery-choice mode]
+  # The Codex session hook below must never reach a real profile, whatever the caller's shell exports.
+  mkdir -p "$BATS_TEST_TMPDIR/codex-home"
+  export CODEX_HOME="$BATS_TEST_TMPDIR/codex-home"
   bash "$SCRIPTS/join.sh" team alice codex "$TEST_PROJECT" >/dev/null
   _seed_role_record team alice thread-gate "$TEST_PROJECT" codex
   mkdir -p "$TEST_SKILL_DIR/run"
@@ -4975,6 +5022,28 @@ SH
   refute grep -q 'NOT delivered' <<<"$GATE_OUT"
 }
 
+@test "session-start.sh under sync mode agmsgd brings agmsgd back although a -readonly open of install.db is refused (the killed-writer WAL case)" {
+  command -v sqlite3 >/dev/null || skip "no sqlite3"
+  local stubbin="$TEST_SKILL_DIR/stubbin" real_sqlite3
+  mkdir -p "$stubbin"
+  real_sqlite3="$(command -v sqlite3)"
+  cat > "$stubbin/sqlite3" <<STUB
+#!/usr/bin/env bash
+for a in "\$@"; do
+  if [ "\$a" = "-readonly" ]; then
+    echo "Error: in prepare, attempt to write a readonly database (8)" >&2
+    exit 8
+  fi
+done
+exec "$real_sqlite3" "\$@"
+STUB
+  chmod +x "$stubbin/sqlite3"
+  PATH="$stubbin:$PATH" GATE_CONNECT=1 GATE_SYNC_MODE=agmsgd _codex_direct_bridge_run on
+  local i=0
+  while [ "$i" -lt 50 ] && [ ! -s "$TEST_SKILL_DIR/daemon-argv" ]; do sleep 0.1; i=$((i + 1)); done
+  grep -q 'start --only-if-op-gen' "$TEST_SKILL_DIR/daemon-argv"
+}
+
 @test "session-start.sh under sync mode agmsgd with no connected team: agmsgd is not started and the sync line is not printed" {
   GATE_SYNC_MODE=agmsgd _codex_direct_bridge_run on
   sleep 1
@@ -5032,4 +5101,18 @@ SH
   _codex_direct_bridge_run on turn
   [ -f "$GATE_LOG" ]
   refute grep -q 'agmsgd delivers notices' <<<"$GATE_OUT"
+}
+
+# --- muse (no agmsg-side hook: delivery_modes=off) ---
+
+@test "delivery muse: status is off and automatic modes are rejected" {
+  run bash "$SCRIPTS/delivery.sh" status muse "$TEST_PROJECT"
+  [ "$status" -eq 0 ]
+  [ "${output#*mode: off}" != "$output" ]
+  local mode
+  for mode in turn monitor both; do
+    run bash "$SCRIPTS/delivery.sh" set "$mode" muse "$TEST_PROJECT"
+    [ "$status" -ne 0 ]
+    [ "${output#*not supported for muse}" != "$output" ]
+  done
 }

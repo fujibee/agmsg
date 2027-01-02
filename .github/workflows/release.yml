@@ -96,6 +96,12 @@ jobs:
         # 404 from registry.npmjs.org. With no registry-url, npm uses its
         # default registry and falls through to OIDC.
 
+      # The keys-only checker ships as one bundled file built from this tree's
+      # sources. A tag must not carry a bundle that differs from a rebuild, so
+      # this fails the run before anything is published.
+      - name: Verify the checker bundle matches its sources
+        run: bash tools/checker/check.sh
+
       - name: Upgrade npm for Trusted Publisher OIDC
         # npm CLI >= 11.5.1 picks up the GitHub OIDC token automatically and
         # exchanges it with npmjs.com. Node 22's bundled npm (10.x) doesn't.

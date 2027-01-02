@@ -59,6 +59,21 @@ all_test_files() {
   find "$REPO_ROOT/tests" -maxdepth 1 -name '*.bats' -exec basename {} \; | LC_ALL=C sort
 }
 
+assert_seconds_table_covers_files() {
+  local table="$1"
+  awk -F '\t' '
+    FILENAME == ARGV[1] {
+      if ($0 !~ /^#/ && NF == 2 && $2 ~ /^[0-9]+$/ && $2 > 0) measured[$1]=1
+      next
+    }
+    !($0 in measured) {
+      printf "Missing positive seconds row for %s in %s\n", $0, ARGV[1]
+      missing=1
+    }
+    END { exit missing }
+  ' "$table" <(all_test_files)
+}
+
 union_of_shards() {
   local total="$1" i
   for ((i = 1; i <= total; i++)); do
@@ -190,7 +205,7 @@ union_of_shards() {
   # Checked across several totals: an off-by-one in the greedy loop can easily
   # be invisible at one shard count and drop a file at another.
   local total
-  for total in 1 2 3 4 5 8; do
+  for total in 1 2 3 4 5 9; do
     run union_of_shards "$total"
     [ "$status" -eq 0 ]
     [ "$output" = "$(all_test_files)" ] || {
@@ -267,7 +282,7 @@ union_of_shards() {
   local pin1="test_remote_engine_start_refusal.bats"
   local pin2="test_remote_status_liveness.bats"
   local total i shard_files together
-  for total in 2 3 4 5 8; do
+  for total in 2 3 4 5 9; do
     together=0
     for ((i = 1; i <= total; i++)); do
       shard_files="$(cd "$REPO_ROOT" && bash "$SHARD" "$i" "$total")"
@@ -308,6 +323,30 @@ union_of_shards() {
   [ "$shard1" != "$shard2" ]
 }
 
+@test "a reserved contract gives its shard less work without losing files" {
+  local dir="$BATS_TEST_TMPDIR/reserved" table="$BATS_TEST_TMPDIR/seconds.tsv" name i
+  mkdir -p "$dir"
+  for name in a b c d e f; do
+    touch "$dir/$name.bats"
+    printf '%s.bats\t10\n' "$name" >> "$table"
+  done
+  run env SHARD_TESTS_SECONDS_TABLE="$table" SHARD_TESTS_OVERHEAD_SHARD=2 SHARD_TESTS_OVERHEAD_SECONDS=15 bash "$SHARD" 2 3 "$dir"
+  [ "$status" -eq 0 ]
+  [ "${#lines[@]}" -eq 1 ]
+  local actual=""
+  for i in 1 2 3; do
+    actual+="$(env SHARD_TESTS_SECONDS_TABLE="$table" SHARD_TESTS_OVERHEAD_SHARD=2 SHARD_TESTS_OVERHEAD_SECONDS=15 bash "$SHARD" "$i" 3 "$dir")"$'\n'
+  done
+  [ "$(printf '%s' "$actual" | sed '/^$/d' | LC_ALL=C sort)" = "$(printf '%s\n' "$dir"/*.bats | LC_ALL=C sort)" ]
+}
+
+@test "an invalid contract reservation is refused" {
+  run env SHARD_TESTS_OVERHEAD_SHARD=4 SHARD_TESTS_OVERHEAD_SECONDS=79 bash "$SHARD" 1 3
+  [ "$status" -eq 2 ]
+  run env SHARD_TESTS_OVERHEAD_SHARD=2 SHARD_TESTS_OVERHEAD_SECONDS=bad bash "$SHARD" 1 3
+  [ "$status" -eq 2 ]
+}
+
 @test "shard-tests.sh rejects out-of-range and non-numeric arguments" {
   run bash "$SHARD" 0 4
   [ "$status" -eq 2 ]
@@ -338,22 +377,64 @@ union_of_shards() {
   # aggregate re-checks coverage against) have to be kept in step by hand. CI
   # verifies coverage end-to-end as well; this catches the drift here.
   local wf="$REPO_ROOT/.github/workflows/tests.yml"
-  local linux mac listed excluded totals
+  local linux mac listed linux_excluded mac_excluded totals
   linux="$(sed -n 's/^ *- { os: ubuntu-latest, total: \([0-9]*\) }$/\1/p' "$wf")"
   mac="$(sed -n 's/^ *- { os: macos-latest, total: \([0-9]*\) }$/\1/p' "$wf")"
   [ -n "$linux" ] && [ -n "$mac" ]
   listed="$(sed -n 's/^ *shard: \[\(.*\)\]$/\1/p' "$wf" | head -1 | tr ',' '\n' | grep -c '[0-9]')"
-  excluded="$(grep -c '^ *- { os: macos-latest, shard: [0-9]* }$' "$wf")"
-  # Linux runs every listed shard; macOS runs the listed ones less the excluded.
-  [ "$listed" -eq "$linux" ]
-  [ "$((listed - excluded))" -eq "$mac" ]
-  # macOS is held at 6: five shards ran 1527-1692 s against the 1800 s job cap.
-  [ "$mac" -eq 6 ]
+  linux_excluded="$(grep -c '^ *- { os: ubuntu-latest, shard: [0-9]* }$' "$wf" || true)"
+  mac_excluded="$(grep -c '^ *- { os: macos-latest, shard: [0-9]* }$' "$wf" || true)"
+  [ "$((listed - linux_excluded))" -eq "$linux" ]
+  [ "$((listed - mac_excluded))" -eq "$mac" ]
+  [ "$linux" -eq 10 ]
+  [ "$mac" -eq 14 ]
   totals="$(sed -n "s/^ *SHARD_TOTALS: '\(.*\)'$/\1/p" "$wf")"
   [ "$totals" = "$linux $mac" ]
   # ...and the shard job's display name must name the same totals.
   grep -q 'bats (${{ matrix.os }} ${{ matrix.shard }}/${{ matrix.total }})' "$wf"
   grep -q 'SHARD_TOTAL: ${{ matrix.total }}' "$wf"
+}
+
+@test "the Mac plan covers every file within twenty-two minutes including setup and the contract" {
+  local i seconds file actual="" expected
+  SECONDS_TABLE="$REPO_ROOT/.github/scripts/bats-file-seconds-macos.tsv"
+  assert_seconds_table_covers_files "$SECONDS_TABLE"
+  export SHARD_TESTS_SECONDS_TABLE="$SECONDS_TABLE"
+  export SHARD_TESTS_OVERHEAD_SHARD=5 SHARD_TESTS_OVERHEAD_SECONDS=102
+  for ((i = 1; i <= 14; i++)); do
+    seconds="$(shard_seconds "$i" 14)"
+    seconds=$((seconds + 30))
+    if [ "$i" -eq 5 ]; then seconds=$((seconds + 102)); fi
+    # Allow new files beyond today's 1199 s plan while retaining eight minutes under the 30-minute job cap.
+    [ "$seconds" -le 1320 ] || { echo "Mac shard $i planned at ${seconds}s" >&2; return 1; }
+    while IFS= read -r file; do
+      [ -n "$file" ] || continue
+      actual="${actual}${file}"$'\n'
+    done < <(cd "$REPO_ROOT" && bash "$SHARD" "$i" 14)
+  done
+  actual="$(printf '%s' "$actual" | LC_ALL=C sort)"
+  expected="$(find "$REPO_ROOT/tests" -maxdepth 1 -name '*.bats' -exec basename {} \; | sed 's#^#tests/#' | LC_ALL=C sort)"
+  [ "$actual" = "$expected" ] || return 1
+}
+
+@test "seconds table coverage names every missing file and its table" {
+  local table
+  REPO_ROOT="$BATS_TEST_TMPDIR/coverage"
+  mkdir -p "$REPO_ROOT/tests"
+  touch "$REPO_ROOT/tests/present.bats" "$REPO_ROOT/tests/missing.bats" "$REPO_ROOT/tests/zero.bats"
+  for table in bats-file-seconds.tsv bats-file-seconds-macos.tsv; do
+    table="$BATS_TEST_TMPDIR/$table"
+    printf 'present.bats\t1\nzero.bats\t0\n' > "$table"
+    run assert_seconds_table_covers_files "$table"
+    [ "$status" -eq 1 ] || return 1
+    [[ "$output" == *"Missing positive seconds row for missing.bats in $table"* ]] || return 1
+    [[ "$output" == *"Missing positive seconds row for zero.bats in $table"* ]] || return 1
+    [[ "$output" != *"for present.bats"* ]] || return 1
+    printf 'missing.bats\t2\nzero.bats\t1\n' >> "$table"
+    run assert_seconds_table_covers_files "$table"
+    [ "$status" -eq 0 ] || return 1
+    [ -z "$output" ] || return 1
+  done
 }
 
 # #1243: count was never the right proxy for a shard's real cost (a
@@ -371,26 +452,39 @@ union_of_shards() {
 # them along with every other shard rather than needing a second test).
 
 @test "shard totals stay balanced by real measured seconds, not count (#1243)" {
-  # Loose ratio bound (1.15x): measured against the real table this comes out
-  # within 1.001x at total=5 -- 1.15 is deliberately not tight to that number,
-  # so ordinary tree growth does not need this test touched, only a genuinely
-  # new imbalance would trip it (which is exactly what happened in practice:
-  # a shard exceeded the 30-minute cap under the design this replaces).
-  local total=5 i s mean sum=0
+  # Linux's largest measured file exceeds twenty minutes by itself. The
+  # existing LPT rule leaves it alone; the other nine share the remaining work.
+  local total=10 i s files sum=0 isolated=0 all="" expected actual
   local -a vals=()
+  assert_seconds_table_covers_files "$SECONDS_TABLE"
   for ((i = 1; i <= total; i++)); do
-    s="$(shard_seconds "$i" "$total")"
-    vals+=("$s")
-    sum=$((sum + s))
+    files="$(cd "$REPO_ROOT" && bash "$SHARD" "$i" "$total")"
+    all="${all}${files}"$'\n'
+    s="$(printf '%s\n' "$files" | awk -F '\t' '
+      FNR == NR { if ($0 !~ /^#/ && NF == 2) { seconds[$1]=$2; total+=$2; n++ }; next }
+      { file=$0; sub(/^.*\//,"",file); sum += (file in seconds ? seconds[file] : int(total/n+0.5)) }
+      END { printf "%d", sum }' "$SECONDS_TABLE" -)"
+    if grep -qF test_remote_escrow.bats <<< "$files"; then
+      [ "$files" = tests/test_remote_escrow.bats ] || return 1
+      [ $((s + 30)) -lt 1800 ] || return 1
+      isolated=$((isolated + 1))
+    else
+      vals+=("$s")
+      sum=$((sum + s))
+    fi
   done
+  [ "$isolated" -eq 1 ] || return 1
+  [ "${#vals[@]}" -eq 9 ] || return 1
   for s in "${vals[@]}"; do
-    # ratio = s / (sum/total), compared as s*total vs sum*1.15 to stay in
-    # integer arithmetic (bash has no floating point).
-    if [ $((s * total * 100)) -gt $((sum * 115)) ]; then
-      echo "shard at ${s}s exceeds 1.15x the mean (sum=${sum}s over $total shards)" >&2
+    [ $((s + 30)) -lt 1200 ] || return 1
+    if [ $((s * 9 * 100)) -gt $((sum * 115)) ]; then
+      echo "shard at ${s}s exceeds 1.15x the other nine's mean" >&2
       return 1
     fi
   done
+  actual="$(printf '%s' "$all" | LC_ALL=C sort)"
+  expected="$(cd "$REPO_ROOT" && find tests -maxdepth 1 -name '*.bats' | LC_ALL=C sort)"
+  [ "$actual" = "$expected" ] || return 1
 }
 
 @test "a file missing from the seconds table is estimated at the average, not dropped (#1243)" {

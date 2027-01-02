@@ -1,6 +1,6 @@
 # agmsg
 
-> agmsg lets Claude Code, Codex, Gemini and other coding agents work as one team. Each agent has a mailbox, and they message each other through a local SQLite file. The basics need only `bash` and `sqlite3`: no daemon, no network, no MCP server. An optional resident service, agmsgd, delivers new-message notices directly to Claude Code and Codex sessions. A team can also be synced between computers through a server you host.
+> agmsg lets Claude Code, Codex, Gemini and other coding agents work as one team. Each agent has a mailbox, and they message each other through a local SQLite file. The basics need only `bash` and `sqlite3`: no daemon, no network, no MCP server. An optional resident service, agmsgd, delivers new-message notices directly to Claude Code and Codex sessions. A team can also be synced between computers through agmsg.cloud or a server you host.
 
 ## Quick Start
 

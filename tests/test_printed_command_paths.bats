@@ -39,7 +39,7 @@ teardown() {
 }
 
 skip_if_no_age() {
-  command -v age >/dev/null 2>&1 && command -v age-keygen >/dev/null 2>&1 || skip "age/age-keygen not installed"
+  command -v age >/dev/null 2>&1 && command -v age-keygen >/dev/null 2>&1 || agmsg_age_unavailable "age/age-keygen not installed"
 }
 
 # The first path inside a printed `bash '<path>' ...` line naming <script>.

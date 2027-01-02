@@ -48,3 +48,55 @@
   echo "$output" | grep -qE '(^|[^0-9])pass 2([^0-9]|$)'
   echo "$output" | grep -qE '(^|[^0-9])fail 0([^0-9]|$)'
 }
+
+# Node on Windows hands the drivers absolute paths with `\` separators, both for
+# the script itself and for the roster file. On Windows these run with real native
+# paths. On POSIX a file name may contain `\`, so a copy literally named
+# `C:\agmsg\...` sends bash down the same path.
+_native_layout() {
+  local root="$BATS_TEST_DIRNAME/.."
+  case "$OSTYPE" in
+    msys*|cygwin*)
+      NATIVE_ROOT="$BATS_TEST_TMPDIR/skill"
+      mkdir -p "$NATIVE_ROOT/teams/t"
+      cp -R "$root/scripts" "$NATIVE_ROOT/scripts"
+      NATIVE_ROSTER_DRIVER="$(cygpath -w "$NATIVE_ROOT/scripts/internal/roster-sync-driver.sh")"
+      NATIVE_STORAGE_DRIVER="$(cygpath -w "$NATIVE_ROOT/scripts/internal/storage-sync-driver.sh")"
+      NATIVE_CONFIG="$(cygpath -w "$NATIVE_ROOT/teams/t")\\config.json"
+      ;;
+    *)
+      NATIVE_ROOT="$BATS_TEST_TMPDIR/C:/agmsg"
+      mkdir -p "$NATIVE_ROOT/teams/t"
+      cp -R "$root/scripts" "$NATIVE_ROOT/scripts"
+      NATIVE_ROSTER_DRIVER='C:\agmsg\scripts\internal\roster-sync-driver.sh'
+      NATIVE_STORAGE_DRIVER='C:\agmsg\scripts\internal\storage-sync-driver.sh'
+      NATIVE_CONFIG='C:\agmsg\teams\t\config.json'
+      cp "$root/scripts/internal/roster-sync-driver.sh" "$BATS_TEST_TMPDIR/$NATIVE_ROSTER_DRIVER"
+      cp "$root/scripts/internal/storage-sync-driver.sh" "$BATS_TEST_TMPDIR/$NATIVE_STORAGE_DRIVER"
+      ;;
+  esac
+}
+
+# Read the value of an assignment from the `bash -x` output.
+_traced() {
+  printf '%s\n' "$output" | sed -n "s/^+ $1=//p" | head -n 1 | tr -d "'\r"
+}
+
+@test "driver-input: roster driver resolves its own and the roster directory from backslash paths" {
+  _native_layout
+  cd "$BATS_TEST_TMPDIR"
+  # An invalid time budget makes the driver exit 15 after both directories are
+  # resolved and before the lock is taken.
+  AGMSG_SYNC_LOCAL_ROSTER_FILE="$NATIVE_CONFIG" AGMSG_ROSTER_SYNC_TIMEOUT_S=x \
+    run bash -x "$NATIVE_ROSTER_DRIVER" prepare t server remote 1
+  [ "$status" -eq 15 ] || { printf '%s\n' "$output" >&3; false; }
+  [ "$(_traced SCRIPT_DIR)" -ef "$NATIVE_ROOT/scripts/internal" ]
+  [ "$(_traced team_dir)" -ef "$NATIVE_ROOT/teams/t" ]
+}
+
+@test "driver-input: storage driver resolves its own directory from a backslash path" {
+  _native_layout
+  cd "$BATS_TEST_TMPDIR"
+  run bash -x "$NATIVE_STORAGE_DRIVER"
+  [ "$(_traced SCRIPT_DIR)" -ef "$NATIVE_ROOT/scripts/internal" ] || { printf '%s\n' "$output" >&3; false; }
+}

@@ -162,35 +162,13 @@ env:
   # Number of parallel bats shards per OS. The matrix and the shard helper must
   # stay in lockstep; the stable summary job below verifies that they do.
   #
-  # 4 -> 5 (#1107). The suite outgrew a 4-shard partition and a 4-shard macOS
-  # leg was reaching the 30-min cap while still passing tests (a slow shard,
-  # not a hang). Five, not six, because the account runs at most FIVE macOS
-  # jobs at once (the concurrency header): a sixth would queue behind the
-  # other five of its own run, inflating the wall clock past what a lighter
-  # shard buys.
-  #
-  # 5 -> 6 (2026-11-03). Re-measured, the suite's macOS total is about 6900 s
-  # of slow-runner time: about 1380 s per shard at 5, and a real 5-shard run
-  # on that partition (41594877205) had a 1527 s shard -- under the cap, but
-  # with little margin. At 6 the plan is about 1150 s per shard. The sixth
-  # macOS bats job still waits for a slot, but the other macOS job in a run
-  # (the jsonl storage contract) takes about 2 minutes, so the wait is short
-  # and the run as a whole finishes sooner than at 5 when it is the only run
-  # holding macOS slots.
-  #
-  # shard-tests.sh weights every file (pinned or not) by its own real measured
-  # macOS seconds from .github/scripts/bats-file-seconds.tsv (#1243) rather
-  # than @test count or a count-equivalent fit -- count was never more than a
-  # loose proxy for a file's real cost, and two prior fits against it (#847,
-  # then a #1243 predecessor that excluded pinned shards outright) each
-  # eventually drifted or traded balance away as the suite grew. Re-measure
-  # that table (its own header says how) when the suite's shape has moved
-  # enough that tests/test_ci_sharding.bats's balance-ratio assertion goes
-  # red, the same way #1107 itself was tracked: a constant sized against an
-  # older system stays right only as long as the system does.
-  # Per-OS shard totals live in the bats-shard matrix (`total`) and, for the
-  # coverage check, in SHARD_TOTALS on the `bats` job: Linux splits finer than
-  # macOS because GitHub runs at most 5 macOS jobs at a time (see there).
+  # Fourteen macOS shards use a separate table from runs 52869003250 and
+  # 52878844087: complete Mac file times, with stated estimates for files
+  # without one. The plan includes the 102s jsonl contract and 30s per-job
+  # setup/cleanup; every job is <=1200s under the unchanged 1800s cap.
+  # Linux keeps ten shards and its existing table. See mac-shard-plan.md
+  # beside the tables for sources, estimates, split counts and planned loads.
+  # Per-OS totals live in the matrix and the aggregate's SHARD_TOTALS.
   # The Windows legs' sqlite3, pinned three ways (#824).
   #
   # This comment used to end "one trip to chocolatey, which is the only time
@@ -428,9 +406,8 @@ jobs:
           # DERIVED rather than named (#706 recurred once already from a hand
           # exception, and a hand exception is what this replaces): the four
           # explicit entry points those two jobs invoke below, plus whichever
-          # bats files currently gate on age -- computed the exact same way
-          # age-v1-contract discovers its own age-gated files further down in
-          # this file (`grep -rl 'skip_if_no_age'`), so a file gaining or
+          # bats files currently gate on age -- discovered from the tree
+          # (`grep -rl 'skip_if_no_age'`), so a file gaining or
           # losing that marker is picked up here without anyone touching this
           # workflow. `tests/test_remote*.bats` alone matches six files by
           # name and only one of them (test_remote.bats) is in this set; the
@@ -697,26 +674,29 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
-        # macOS runs 6 shards, Linux 10. Five shards gave macOS shards of 1527-1692 s
-        # on real runners (cap 1800 s, #1107), so macOS stays at 6. GitHub runs at
-        # most 5 macOS jobs at once for this account, so a sixth shard can wait for
-        # a slot; folding the macOS storage contract into shard 5 (instead of a job
-        # of its own) keeps a run at 6 macOS bats jobs, not 7.
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+        # Mac weights come from runs 52869003250 and 52878844087. Fourteen
+        # shards plan at <=1199 seconds including 30s setup/cleanup, with
+        # 102s reserved on shard 5 for the jsonl contract. The cap stays 30m.
+        # Linux retains ten shards and its existing weights (the split device
+        # suite's two weights sum to its former weight).
         exclude:
-          - { os: macos-latest, shard: 7 }
-          - { os: macos-latest, shard: 8 }
-          - { os: macos-latest, shard: 9 }
-          - { os: macos-latest, shard: 10 }
+          - { os: ubuntu-latest, shard: 11 }
+          - { os: ubuntu-latest, shard: 12 }
+          - { os: ubuntu-latest, shard: 13 }
+          - { os: ubuntu-latest, shard: 14 }
         include:
           - { os: ubuntu-latest, total: 10 }
-          - { os: macos-latest, total: 6 }
+          - { os: macos-latest, total: 14 }
     env:
       SHARD_TOTAL: ${{ matrix.total }}
       # A single bats test that hangs used to hold a shard until its 30-minute
       # cap (test_remote #54, then a rerun on top of it). No test legitimately
       # runs this long; the offender is named in the log and fails alone.
       BATS_TEST_TIMEOUT: 180
+      # The Linux shards install a pinned age (below), so a missing age is a failure there, not a skip.
+      # A user's own machine, and the macOS shards, still skip the tests that need it.
+      AGMSG_REQUIRE_AGE: ${{ matrix.os == 'ubuntu-latest' && '1' || '' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -749,6 +729,9 @@ jobs:
         env:
           SHARD: ${{ matrix.shard }}
           AGMSG_BATS_SKIP: ${{ needs.changes.outputs.bats_skip }}
+          SHARD_TESTS_OVERHEAD_SHARD: ${{ matrix.os == 'macos-latest' && '5' || '0' }}
+          SHARD_TESTS_SECONDS_TABLE: ${{ matrix.os == 'macos-latest' && '.github/scripts/bats-file-seconds-macos.tsv' || '.github/scripts/bats-file-seconds.tsv' }}
+          SHARD_TESTS_OVERHEAD_SECONDS: ${{ matrix.os == 'macos-latest' && '102' || '0' }}
         run: |
           set -euo pipefail
           if [ "$SHARD" -gt "$SHARD_TOTAL" ]; then
@@ -823,12 +806,30 @@ jobs:
           npm install -g bats
           echo "$HOME/.npm-global/bin" >> "$GITHUB_PATH"
 
+      # The standard age implementation, the same pinned release the age-v1 contract job uses, from its
+      # release tarball and checked against a digest written here, so it costs seconds and needs no Go
+      # toolchain or cache. Linux only: AGMSG_REQUIRE_AGE makes a missing age fail the tests that need it.
+      - name: Install pinned age (Linux)
+        if: runner.os == 'Linux' && steps.gate.outputs.run == 'true' && steps.plan.outputs.all_skip != 'true'
+        env:
+          AGE_VERSION: v1.3.1
+          AGE_SHA256: bdc69c09cbdd6cf8b1f333d372a1f58247b3a33146406333e30c0f26e8f51377
+        run: |
+          set -euo pipefail
+          tgz="$RUNNER_TEMP/age.tar.gz"
+          curl -fsSL --retry 3 -o "$tgz" "https://github.com/FiloSottile/age/releases/download/${AGE_VERSION}/age-${AGE_VERSION}-linux-amd64.tar.gz"
+          echo "${AGE_SHA256}  ${tgz}" | sha256sum -c -
+          mkdir -p "$HOME/.local/age-bin"
+          tar -xzf "$tgz" -C "$HOME/.local/age-bin" --strip-components=1 age/age age/age-keygen
+          echo "$HOME/.local/age-bin" >> "$GITHUB_PATH"
+
       - name: Show tool versions
         if: steps.gate.outputs.run == 'true' && steps.plan.outputs.all_skip != 'true'
         run: |
           bash --version | head -1
           sqlite3 --version
           bats --version
+          if [ "$RUNNER_OS" = Linux ]; then age --version; age-keygen --version; fi
 
       # Diagnostics for the shards that report every test ok and then sit
       # silent until the job's cap. The sampler writes to a file and never to
@@ -991,7 +992,7 @@ jobs:
   # Keep the required check name stable even if the shard count changes.
   bats:
     name: bats
-    needs: [changes, bats-shard]
+    needs: [changes, bats-shard, node-unit]
     if: ${{ !cancelled() && github.event.action != 'closed' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -1003,7 +1004,7 @@ jobs:
       - uses: actions/checkout@v4
 
       # Where the macOS shards are meant to run (daily, the release pull request, a pull request
-      # labelled macos), each of the six must have run on a macOS runner and passed. The matrix
+      # labelled macos), each of the fourteen must have run on a macOS runner and passed. The matrix
       # result alone does not say that: a shard reported from an ubuntu runner, or a matrix
       # edited down to fewer macOS legs, also reads as success. An ordinary pull request leaves
       # the macOS shards out on purpose and skips this check. Read from the latest attempt of
@@ -1019,21 +1020,21 @@ jobs:
           jobs="$(gh api --paginate "repos/$REPO/actions/runs/$RUN_ID/jobs?filter=latest&per_page=100" \
             --jq '.jobs[] | [.name, (.conclusion // .status), ((.labels // []) | join(","))] | @tsv')"
           bad=0
-          for shard in 1 2 3 4 5 6; do
-            row="$(printf '%s\n' "$jobs" | awk -F '\t' -v n="bats (macos-latest $shard/6)" 'index($1, n) == 1' | head -n 1)"
+          for shard in 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do
+            row="$(printf '%s\n' "$jobs" | awk -F '\t' -v n="bats (macos-latest $shard/14)" 'index($1, n) == 1' | head -n 1)"
             if [ -z "$row" ]; then
-              echo "::error::macOS shard $shard/6 is missing from this run"; bad=1; continue
+              echo "::error::macOS shard $shard/14 is missing from this run"; bad=1; continue
             fi
             conclusion="$(printf '%s' "$row" | cut -f2)"
             labels="$(printf '%s' "$row" | cut -f3)"
             case ",$labels," in
               *,macos-latest,*) ;;
-              *) echo "::error::macOS shard $shard/6 did not run on a macOS runner (labels: $labels)"; bad=1; continue ;;
+              *) echo "::error::macOS shard $shard/14 did not run on a macOS runner (labels: $labels)"; bad=1; continue ;;
             esac
-            [ "$conclusion" = success ] || { echo "::error::macOS shard $shard/6 ended $conclusion"; bad=1; }
+            [ "$conclusion" = success ] || { echo "::error::macOS shard $shard/14 ended $conclusion"; bad=1; }
           done
           [ "$bad" -eq 0 ] || exit 1
-          echo "All six macOS shards ran on macOS and passed."
+          echo "All fourteen macOS shards ran on macOS and passed."
 
       - name: Check shard results
         env:
@@ -1057,6 +1058,18 @@ jobs:
               ;;
             *) echo "::error::the bats shards did not all pass (result: $RESULT)"; exit 1 ;;
           esac
+
+      - name: Check Node test results
+        env:
+          RESULT: ${{ needs.node-unit.result }}
+          GUIDES_ONLY: ${{ needs.changes.outputs.guides_only }}
+          CHANGES_RESULT: ${{ needs.changes.result }}
+        run: |
+          set -euo pipefail
+          if [ "$RESULT" = success ]; then exit 0; fi
+          if [ "$RESULT" = skipped ] && [ "$GUIDES_ONLY" = true ] && [ "$CHANGES_RESULT" = success ]; then exit 0; fi
+          echo "::error::Node tests did not pass (result: $RESULT)"
+          exit 1
 
       - name: Guides-only change — no suite to report on
         if: needs.changes.outputs.guides_only == 'true' && needs.changes.result == 'success'
@@ -1087,14 +1100,14 @@ jobs:
         # manifests/bats-manifest-macos-latest-*/shard-files.txt: No such
         # file`), so a --failed rerun went red here even when every shard
         # had actually passed. shard-tests.sh's partition is a pure function
-        # of the tree and $SHARD_TOTAL -- no OS parameter, see its own
-        # header -- so recomputing it here needs nothing any shard produced,
+        # of the tree, $SHARD_TOTAL and the optional contract reservation;
+        # recomputing it here needs nothing any shard produced,
         # and is the same union on every run regardless of which shards (if
         # any) were actually re-executed.
         env:
           AGMSG_BATS_SKIP: ${{ needs.changes.outputs.bats_skip }}
           # Linux total, macOS total: the `total` values of the bats-shard matrix.
-          SHARD_TOTALS: '10 6'
+          SHARD_TOTALS: '10 14'
           MACOS: ${{ needs.changes.outputs.macos }}
         run: |
           set -euo pipefail
@@ -1104,6 +1117,13 @@ jobs:
             expected="$(printf '%s\n' "$expected" | grep -vxF -f <(printf '%s' "$AGMSG_BATS_SKIP" | tr ',' '\n') || true)"
           fi
           for SHARD_TOTAL in $SHARD_TOTALS; do
+            export SHARD_TESTS_OVERHEAD_SHARD=0 SHARD_TESTS_OVERHEAD_SECONDS=0
+            export SHARD_TESTS_SECONDS_TABLE=.github/scripts/bats-file-seconds.tsv
+            if [ "$SHARD_TOTAL" -eq 14 ]; then
+              SHARD_TESTS_OVERHEAD_SHARD=5
+              SHARD_TESTS_OVERHEAD_SECONDS=102
+              SHARD_TESTS_SECONDS_TABLE=.github/scripts/bats-file-seconds-macos.tsv
+            fi
             actual="$(
               for shard in $(seq 1 "$SHARD_TOTAL"); do
                 .github/scripts/shard-tests.sh "$shard" "$SHARD_TOTAL"
@@ -1121,13 +1141,64 @@ jobs:
           count="$(printf '%s\n' "$expected" | grep -c . || true)"
           # What ran: macOS shards run daily, on the release pull request and on a
           # pull request labelled macos; any other pull request runs the ubuntu shards alone.
-          if [ "$MACOS" != false ]; then ran="the ubuntu (10) and macOS (6) shards"; else ran="the ubuntu shards only (macOS runs daily, on the release pull request, and with the macos label)"; fi
+          if [ "$MACOS" != false ]; then ran="the ubuntu (10) and macOS (14) shards"; else ran="the ubuntu shards only (macOS runs daily, on the release pull request, and with the macos label)"; fi
           if [ -n "$AGMSG_BATS_SKIP" ]; then
             skipped="$(printf '%s' "$AGMSG_BATS_SKIP" | tr ',' '\n' | grep -c . || true)"
             printf '%s\n' "## bats: suite ran, $skipped file(s) skipped" "" "$count test files ran on $ran, and every shard that ran passed. $skipped more file(s) were not run because nothing they read was changed by this diff; the release pull request and the daily run cover them." >> "$GITHUB_STEP_SUMMARY"
           else
             printf '%s\n' "## bats: suite ran" "" "$count test files ran on $ran, and every shard that ran passed." >> "$GITHUB_STEP_SUMMARY"
           fi
+
+  # Run the complete glob independently of the Bats wrappers. Duplicated
+  # execution is intentional: new files cannot fall through an owner list.
+  node-unit:
+    name: Node tests
+    needs: changes
+    if: ${{ !cancelled() && github.event.action != 'closed' && (needs.changes.result != 'success' || needs.changes.outputs.guides_only != 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        if: needs.changes.outputs.docs_only != 'true'
+        with:
+          node-version: 22
+
+      - name: Docs-only change — skipping Node execution
+        if: needs.changes.outputs.docs_only == 'true'
+        run: echo "Documentation-only diff; the Node tests did not run."
+
+      - uses: actions/setup-go@v5
+        if: needs.changes.outputs.docs_only != 'true'
+        with:
+          go-version: '1.25.x'
+
+      - name: Ensure SQLite and jq are available
+        if: needs.changes.outputs.docs_only != 'true'
+        run: |
+          sqlite3 --version >/dev/null 2>&1 && jq --version >/dev/null 2>&1 || {
+            sudo apt-get update
+            sudo apt-get install -y sqlite3 jq
+          }
+
+      - name: Install pinned age implementation
+        if: needs.changes.outputs.docs_only != 'true'
+        run: |
+          go install filippo.io/age/cmd/age@v1.3.1
+          go install filippo.io/age/cmd/age-keygen@v1.3.1
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Run all top-level Node tests
+        if: needs.changes.outputs.docs_only != 'true'
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(tests/*.test.mjs)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error::tests/*.test.mjs matched no files"
+            exit 1
+          fi
+          node --test --test-concurrency=2 "${files[@]}"
 
   # The age-v1 vectors are shared normative fixtures. Exercise them with the
   # pinned standard age implementation instead of accepting only mock crypto
@@ -1137,11 +1208,7 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && github.event.action != 'closed' && (needs.changes.result != 'success' || needs.changes.outputs.guides_only != 'true') }}
     runs-on: ubuntu-latest
-    # Was 10, sized for the vectors and one filtered test. This job now runs
-    # every age-gated test -- about a hundred, across two files -- on top of a
-    # go install, so the old cap would have turned a slow runner into a
-    # cancellation rather than a result.
-    timeout-minutes: 25
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
@@ -1181,25 +1248,10 @@ jobs:
           AGMSG_AGE_BIN="$age_bin" bats --print-output-on-failure tests/test_jsonl_remote_sync.bats
           AGE_BIN="$age_bin" node docs/spec/vectors/verify-age-v1-vectors.mjs
 
-      # Every test that gates itself on age, discovered from the tree rather than
-      # listed here. A list is how #567 happened on the Windows side: a file the
-      # list did not name ran in no job at all, and CI went on reporting green
-      # while never executing it. The same hole was open here -- 31 tests gate on
-      # age, the shards skip them for want of the binary, and this job named one
-      # of them, so 30 were executed nowhere. Two of those were already red.
-      - name: Run every age-gated test
-        if: needs.changes.outputs.contracts_needed != 'false'
-        run: |
-          command -v age >/dev/null
-          command -v age-keygen >/dev/null
-          files="$(grep -rl 'skip_if_no_age' tests/*.bats | sort | tr '\n' ' ')"
-          echo "age-gated files: $files"
-          # A discovery that finds nothing must fail loudly. Silently running no
-          # tests is indistinguishable from running them all successfully, which
-          # is the failure this step exists to end.
-          [ -n "$files" ] || { echo "::error::no age-gated test files found; the discovery is broken"; exit 1; }
-          # shellcheck disable=SC2086
-          bats --print-output-on-failure $files
+      # The tests that gate themselves on age are not run here any more: the
+      # ubuntu shards of the bats job install the same pinned age release and
+      # fail, instead of skipping, when it is missing (AGMSG_REQUIRE_AGE), so
+      # each of them runs once, in the shard that owns its file.
 
   # Continuously verify that the storage contract is backend-portable: run the
   # SAME driver-agnostic contract suite against the jsonl driver (the sqlite run
@@ -1218,8 +1270,8 @@ jobs:
       fail-fast: false
       matrix:
         # The macOS leg runs as the last step of macOS bats shard 5 (see the
-        # bats-shard job): a macOS job of its own would be a sixth, and only 5
-        # run at once.
+        # bats-shard job), with its extra time reserved in that shard's load.
+        # This keeps the contract from taking a tenth macOS runner slot.
         os: [ubuntu-latest]
     steps:
       - uses: actions/checkout@v4
@@ -1822,6 +1874,25 @@ jobs:
       - name: No unguarded environment read
         run: .github/scripts/check-unguarded-env-reads.sh
 
+      - name: No case in a command substitution that bash 3.2 cannot parse
+        run: .github/scripts/check-bash32-case-in-substitution.sh
+
+  checker-bundle:
+    name: checker bundle
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # Unconditional, like the static checks around it: a job that skips on some
+    # diffs is a required context that can sit pending. It costs one npm ci of
+    # the pinned bundler and a rebuild, and it catches a change to a bundled
+    # source (sync-cipher, age-lib, the vendored age, message-address, the
+    # strict parser) that was not followed by tools/checker/build.sh at the PR,
+    # not at the release.
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: The committed checker bundle matches a rebuild
+        run: bash tools/checker/check.sh
+
   private-names:
     name: internal names
     runs-on: ubuntu-latest
@@ -1844,7 +1915,7 @@ jobs:
   # runs report on themselves as before.
   notify-daily-red:
     name: daily full run result
-    needs: [changes, bats-shard, bats, age-v1-contract, storage-jsonl, bats-windows, app-check, server-check, app-test-windows, enforced-assertions, errexit-status-reads, unguarded-env-reads, private-names]
+    needs: [changes, bats-shard, bats, node-unit, age-v1-contract, storage-jsonl, bats-windows, app-check, server-check, app-test-windows, enforced-assertions, errexit-status-reads, unguarded-env-reads, private-names]
     if: ${{ always() && github.event_name == 'schedule' && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5

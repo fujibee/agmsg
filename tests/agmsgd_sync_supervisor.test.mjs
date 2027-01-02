@@ -1,15 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync, statSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync, statSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
-  BACKOFF_BASE_MS, BACKOFF_CAP_MS, classifyRefusal, createSyncSupervisor, listConnectedTeams, readSyncMode,
+  BACKOFF_BASE_MS, BACKOFF_CAP_MS, FETCH_TICK_MS, defaultSignalGroup, fetchIntervalMs, classifyRefusal, createSyncSupervisor, isAgmsgCloudEndpoint, listConnectedTeams, readSyncMode,
   supervisorStatePath, supervisorHoldPath, supervisorRestartPath, supervisorServesTeam, UNIT_WAIT_MS,
 } from '../scripts/daemon/sync-supervisor.mjs';
 
-const SECRET_ENDPOINT = 'https://cloud.example/t/agsy_deadbeef_SECRETSECRETSECRETSECRETSECRETSECRETSEC';
+const SECRET_ENDPOINT = 'https://sync.agmsg.cloud/t/agsy_deadbeef_SECRETSECRETSECRETSECRETSECRETSECRETSEC';
+const SELF_HOSTED_ENDPOINT = 'https://sync.example.org/t/agsy_deadbeef_SECRETSECRETSECRETSECRETSECRETSECRETSEC';
 
 function install(t, { teams = ['alpha'], mode = 'agmsgd' } = {}) {
   const root = mkdtempSync(path.join(tmpdir(), 'agmsgd-sync-sup-'));
@@ -19,11 +21,11 @@ function install(t, { teams = ['alpha'], mode = 'agmsgd' } = {}) {
   if (mode) writeFileSync(path.join(root, 'run', 'sync-mode'), `${mode}\n`);
   return root;
 }
-function addTeam(root, team, { connected = true } = {}) {
+function addTeam(root, team, { connected = true, endpoint = SECRET_ENDPOINT } = {}) {
   mkdirSync(path.join(root, 'teams', team), { recursive: true });
   writeFileSync(path.join(root, 'teams', team, 'config.json'), JSON.stringify({
     name: team,
-    remote_binding: { endpoint: SECRET_ENDPOINT, connected_at: '2026-11-30T00:00:00Z', disconnected_at: connected ? null : '2026-11-30T01:00:00Z' },
+    remote_binding: { endpoint, connected_at: '2026-11-30T00:00:00Z', disconnected_at: connected ? null : '2026-11-30T01:00:00Z' },
   }));
 }
 
@@ -33,6 +35,7 @@ function harness(t, options = {}) {
   const spawned = [];
   const lines = [];
   const alive = new Set();
+  const groupSignals = [];
   // No test may signal a real process: signals are recorded, and no process query runs.
   const signals = [];
   const spawnProcess = (command, args, opts) => {
@@ -48,12 +51,14 @@ function harness(t, options = {}) {
   const supervisor = createSyncSupervisor({
     installRoot: root, now: () => clock.t, spawnProcess, log: (m) => lines.push(m),
     isAlive: (pid) => alive.has(pid), cmdlineOf: () => '',
+    // A real group signal would hit a real process group: the fake pids are signalled through the fake child.
+    signalGroup: (pid, signal) => { const found = spawned.find((entry) => entry.child.pid === pid); groupSignals.push([pid, signal]); found?.child.kill(signal); },
     signalProcess: (pid, signal) => { signals.push([pid, signal]); }, processFactsOf: () => null, ...options.supervisor,
   });
   const advance = (ms) => { clock.t += ms; };
   const state = (team = 'alpha') => supervisor.states().find((s) => s.team === team);
   const file = (team = 'alpha') => JSON.parse(readFileSync(supervisorStatePath(root, team), 'utf8'));
-  return { root, clock, spawned, lines, alive, signals, supervisor, advance, state, file };
+  return { root, clock, spawned, lines, alive, signals, supervisor, advance, state, file, groupSignals };
 }
 
 test('standalone mode (the default, and when the file is absent) starts nothing', async (t) => {
@@ -168,33 +173,31 @@ test('no completed cycle for the stall deadline: the engine is asked to end, the
   assert.notEqual(h.state().state, 'stopping');
 });
 
-test('a refusal is a label over a running engine, never a kill: 401 unauthenticated and 410 resync-required included', async (t) => {
-  // On a self-hosted server a 401 is a missing or wrong credential (a proxy in front, a
-  // changed token) and a 410 is "resync required" after a retention gap. Neither says the
-  // machine was removed, and neither stops the engine.
-  assert.equal(classifyRefusal({ status: 401, code: 'unauthenticated' }).state, 'refused');
-  assert.equal(classifyRefusal({ status: 410, code: 'resync-required' }).state, 'refused');
+test('named states: the server\'s refusal, a removed device, a limit and a key wait are labels over a running engine, never a kill', async (t) => {
+  assert.equal(classifyRefusal({ status: 401, code: 'unauthenticated' }).state, 'removed');
+  assert.equal(classifyRefusal({ status: 410, code: 'revoked' }).state, 'removed');
+  assert.equal(classifyRefusal({ status: 429, code: 'rate' }).state, 'over_limit');
+  assert.equal(classifyRefusal({ status: 402, code: null }).state, 'over_limit');
+  assert.equal(classifyRefusal({ status: null, code: 'key-import-required' }).state, 'fenced_awaiting_bundle');
   assert.equal(classifyRefusal({ status: 403, code: 'forbidden' }).state, 'refused');
-  assert.equal(classifyRefusal({ status: 429, code: 'rate' }).state, 'refused');
   assert.equal(classifyRefusal(null), null);
 
-  for (const [status, code] of [[401, 'unauthenticated'], [410, 'resync-required']]) {
-    const h = harness(t, { supervisor: { limits: { STALL_MS: 60_000 } } });
-    await h.supervisor.pollOnce();
-    const child = h.spawned[0].child;
-    writeFileSync(path.join(h.root, 'run', 'remote-sync.alpha.refusal.json'), `${JSON.stringify({ type: 'sync_refusal', status, code, at: new Date(h.clock.t).toISOString() })}\n`);
-    // Long past the stall deadline: a team that is being refused has no successful cycles
-    // and is not killed for it.
-    h.advance(10 * 60_000);
-    await h.supervisor.pollOnce();
-    assert.equal(h.state().state, 'refused');
-    assert.match(h.state().reason, new RegExp(`the server answered ${status}`));
-    assert.deepEqual(child.kills, [], `${status} does not end the engine`);
-    assert.equal(h.spawned.length, 1);
-  }
+  const h = harness(t, { supervisor: { limits: { STALL_MS: 60_000 } } });
+  await h.supervisor.pollOnce();
+  const child = h.spawned[0].child;
+  writeFileSync(path.join(h.root, 'run', 'remote-sync.alpha.refusal.json'), `${JSON.stringify({ type: 'sync_refusal', status: 401, code: 'unauthenticated', at: new Date(h.clock.t).toISOString() })}\n`);
+  // Long past the stall deadline: a team that is being refused has no successful cycles
+  // and is not killed for it.
+  h.advance(10 * 60_000);
+  await h.supervisor.pollOnce();
+  assert.equal(h.state().state, 'removed');
+  assert.match(h.state().reason, /removed by the server/);
+  assert.match(h.state().reason, /remote\.sh connect or pull/);
+  // A device the server removed stops for good.
+  assert.deepEqual(child.kills, ['SIGTERM']);
 });
 
-test('an engine that ends after a 401 is restarted by the ordinary backoff, not held back for good', async (t) => {
+test('a removed device is not started again by any timer, and only a reconnect puts the team back', async (t) => {
   const h = harness(t, { supervisor: { limits: { STALL_MS: 60_000 } } });
   await h.supervisor.pollOnce();
   const child = h.spawned[0].child;
@@ -202,12 +205,105 @@ test('an engine that ends after a 401 is restarted by the ordinary backoff, not 
   writeFileSync(path.join(h.root, 'run', 'remote-sync.alpha.refusal.json'), `${JSON.stringify({ status: 401, code: 'unauthenticated', at: new Date(h.clock.t).toISOString() })}\n`);
   h.advance(1000);
   await h.supervisor.pollOnce();
-  child.die(1);
   await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(h.state().state, 'backoff');
-  h.advance(10 * 60_000);
+  assert.equal(h.state().state, 'removed', 'its exit does not turn the state into a plain stop');
+  for (let n = 0; n < 5; n += 1) { h.advance(24 * 60 * 60_000); await h.supervisor.pollOnce(); }
+  assert.equal(h.spawned.length, 1, 'no timer starts it again, however long it waits');
+  assert.equal(h.file().state, 'removed');
+  // connect or pull rewrites the team config: the team is supervised again.
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  addTeam(h.root, 'alpha');
+  rmSync(path.join(h.root, 'run', 'remote-sync.alpha.refusal.json'), { force: true });
   await h.supervisor.pollOnce();
-  assert.equal(h.spawned.length, 2, 'the backoff timer starts it again');
+  assert.equal(h.spawned.length, 2);
+  assert.equal(h.state().state, 'running');
+});
+
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+function writeDeviceRecord(root, body) {
+  mkdirSync(path.join(root, 'run', 'device'), { recursive: true });
+  writeFileSync(path.join(root, 'run', 'device', 'device.json'), body);
+}
+
+test('device_replaced is a removed state whose recovery names remote.sh reapprove and the team', async (t) => {
+  const named = classifyRefusal({ status: 401, code: 'device_replaced' });
+  assert.equal(named.state, 'removed');
+  assert.match(named.recovery, /remote\.sh reapprove <team>/);
+  const h = harness(t, { teams: ['alpha', 'beta'] });
+  await h.supervisor.pollOnce();
+  writeFileSync(path.join(h.root, 'run', 'remote-sync.beta.refusal.json'), `${JSON.stringify({ status: 401, code: 'device_replaced', at: new Date(h.clock.t).toISOString() })}\n`);
+  h.advance(1000);
+  await h.supervisor.pollOnce();
+  assert.equal(h.state('beta').state, 'removed');
+  assert.match(h.state('beta').reason, /remote\.sh reapprove beta\b/);
+  assert.doesNotMatch(h.state('beta').reason, /<team>/);
+  assert.doesNotMatch(h.state('beta').reason, /connect or pull/);
+  assert.notEqual(h.state('alpha').state, 'removed');
+  // Another removal keeps the connect-or-pull recovery.
+  writeFileSync(path.join(h.root, 'run', 'remote-sync.alpha.refusal.json'), `${JSON.stringify({ status: 401, code: 'unauthenticated', at: new Date(h.clock.t).toISOString() })}\n`);
+  h.advance(1000);
+  await h.supervisor.pollOnce();
+  assert.match(h.state('alpha').reason, /remote\.sh connect or pull/);
+});
+
+test('a removed team resumes when the device record changes (reapprove), with the team config untouched', async (t) => {
+  const h = harness(t);
+  writeDeviceRecord(h.root, '{"v":1}\n');
+  await h.supervisor.pollOnce();
+  h.spawned[0].child.autoExit = true;
+  writeFileSync(path.join(h.root, 'run', 'remote-sync.alpha.refusal.json'), `${JSON.stringify({ status: 401, code: 'device_replaced', at: new Date(h.clock.t).toISOString() })}\n`);
+  h.advance(1000);
+  await h.supervisor.pollOnce();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(h.state().state, 'removed');
+  const configBefore = statSync(path.join(h.root, 'teams', 'alpha', 'config.json')).mtimeMs;
+  // Nothing changed: it stays removed however long it waits.
+  for (let n = 0; n < 3; n += 1) { h.advance(24 * 60 * 60_000); await h.supervisor.pollOnce(); }
+  assert.equal(h.spawned.length, 1);
+  assert.equal(h.state().state, 'removed');
+  // reapprove rewrites the device record only.
+  await wait(15);
+  writeDeviceRecord(h.root, '{"v":2}\n');
+  rmSync(path.join(h.root, 'run', 'remote-sync.alpha.refusal.json'), { force: true });
+  assert.equal(statSync(path.join(h.root, 'teams', 'alpha', 'config.json')).mtimeMs, configBefore, 'the team config was not touched');
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 2, 'the engine is started again');
+  assert.equal(h.state().state, 'running');
+});
+
+test('a removed fetch team resumes when the device record changes, with the team config untouched', async (t) => {
+  const h = fetchHarness(t);
+  writeDeviceRecord(h.root, '{"v":1}\n');
+  await h.supervisor.pollOnce();
+  writeFileSync(path.join(h.root, 'run', 'remote-sync.od.refusal.json'), `${JSON.stringify({ status: 401, code: 'device_replaced', at: new Date(h.clock.t).toISOString() })}\n`);
+  h.spawned[0].child.die(1);
+  assert.equal(h.state('od').state, 'removed');
+  assert.match(h.state('od').reason, /remote\.sh reapprove od\b/);
+  h.advance(FETCH_TICK_MS * 3);
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 1, 'not asked again while nothing changed');
+  await wait(15);
+  writeDeviceRecord(h.root, '{"v":2}\n');
+  rmSync(path.join(h.root, 'run', 'remote-sync.od.refusal.json'), { force: true });
+  h.advance(FETCH_TICK_MS);
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 2, 'asked again after reapprove');
+});
+
+test('a team with no sync configuration is awaiting_unlock: asked again when its config changes, not on every backoff', async (t) => {
+  const h = harness(t, { supervisor: { limits: { UNLOCK_RETRY_MS: 10 * 60_000 } } });
+  await h.supervisor.pollOnce();
+  // The engine says so by its exit status; nothing is read from its output.
+  h.spawned[0].child.die(12);
+  assert.equal(h.state().state, 'awaiting_unlock');
+  h.advance(60_000);
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 1, 'nothing changed: it is not started again');
+  // unlock rewrites the team config.
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  writeFileSync(path.join(h.root, 'teams', 'alpha', 'config.json'), JSON.stringify({ name: 'alpha', changed: true, remote_binding: { endpoint: SECRET_ENDPOINT, connected_at: '2026-11-30T00:00:00Z', disconnected_at: null } }));
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 2);
 });
 
 test('an engine for this team that agmsgd did not start is not duplicated: held_elsewhere, asked again later', async (t) => {
@@ -337,8 +433,7 @@ test('a refusal left by an earlier run is not about the engine started after a r
   writeFileSync(path.join(h.root, 'run', 'remote-sync.alpha.refusal.json'), `${JSON.stringify({ status: 401, code: 'unauthenticated', at: new Date(h.clock.t + 1000).toISOString() })}\n`);
   h.advance(2000);
   await h.supervisor.pollOnce();
-  assert.equal(h.state().state, 'refused');
-  assert.deepEqual(h.spawned[0].child.kills, [], 'a refusal never ends the engine');
+  assert.equal(h.state().state, 'removed');
 });
 
 test('what the server said is shown only when it is a plain status and a short plain code: a URL or secret-shaped code is never copied to a state file or a log', async (t) => {
@@ -501,6 +596,524 @@ test('restart_served names the request an engine was started for', async (t) => 
   assert.equal(h.file().restart_served, statSync(supervisorRestartPath(h.root, 'alpha')).mtimeMs);
 });
 
+// A second agmsgd over the same install, as after a daemon restart.
+function secondSupervisor(h, spawned) {
+  const spawnProcess = (command, args, opts) => {
+    const child = new EventEmitter();
+    child.pid = 6000 + spawned.length;
+    child.kills = [];
+    child.kill = (signal) => { child.kills.push(signal); return true; };
+    spawned.push({ command, args, opts, child });
+    return child;
+  };
+  return createSyncSupervisor({
+    installRoot: h.root, now: () => h.clock.t, spawnProcess, log: () => {},
+    isAlive: () => false, cmdlineOf: () => '', signalGroup: () => {}, signalProcess: () => {}, processFactsOf: () => null,
+  });
+}
+
+test('a restart request an earlier agmsgd already served is not new to the next agmsgd: no respawn', async (t) => {
+  const h = harness(t);
+  await h.supervisor.pollOnce();
+  writeFileSync(supervisorRestartPath(h.root, 'alpha'), 'now\n');
+  await h.supervisor.pollOnce();
+  h.spawned[0].child.die(0);
+  await h.supervisor.pollOnce();
+  const served = statSync(supervisorRestartPath(h.root, 'alpha')).mtimeMs;
+  assert.equal(h.file().restart_served, served);
+  const spawned = [];
+  const next = secondSupervisor(h, spawned);
+  await next.pollOnce();
+  h.advance(10_000);
+  await next.pollOnce();
+  assert.equal(spawned.length, 1, 'one engine for the new agmsgd');
+  assert.deepEqual(spawned[0].child.kills, [], 'the served request does not end the engine again');
+  assert.equal(h.file().restart_served, served, 'the engine is started for the request already served');
+  assert.equal(next.states()[0].failures, 0);
+});
+
+test('a restart request newer than the one an earlier agmsgd served is still served', async (t) => {
+  const h = harness(t);
+  await h.supervisor.pollOnce();
+  writeFileSync(supervisorRestartPath(h.root, 'alpha'), 'now\n');
+  await h.supervisor.pollOnce();
+  h.spawned[0].child.die(0);
+  await h.supervisor.pollOnce();
+  const served = statSync(supervisorRestartPath(h.root, 'alpha')).mtimeMs;
+  const spawned = [];
+  const next = secondSupervisor(h, spawned);
+  await next.pollOnce();
+  assert.equal(spawned.length, 1);
+  const later = new Date(served + 60_000);
+  utimesSync(supervisorRestartPath(h.root, 'alpha'), later, later);
+  h.advance(10_000);
+  await next.pollOnce();
+  assert.deepEqual(spawned[0].child.kills, ['SIGTERM'], 'the newer request ends the engine so it can be started again');
+});
+
+test('a team whose mode record says fetch gets no engine, and one that switches to fetch has its engine ended', async (t) => {
+  const h = harness(t, { teams: ['alpha', 'beta'] });
+  writeFileSync(path.join(h.root, 'run', 'remote-sync.beta.mode'), 'fetch\nfrom-now\n');
+  assert.deepEqual(listConnectedTeams(h.root), ['alpha']);
+  await h.supervisor.pollOnce();
+  // The engine team gets a `run` child; the fetch team gets a fetch child, never a `run` one.
+  assert.deepEqual(h.spawned.filter((s) => s.args[1] === 'run').map((s) => s.args[3]), ['alpha']);
+  assert.deepEqual(h.spawned.filter((s) => s.args[1] === 'fetch').map((s) => s.args[2]), ['beta']);
+  const before = h.spawned.length;
+  // A record that says anything else is the default: an engine runs.
+  writeFileSync(path.join(h.root, 'run', 'remote-sync.beta.mode'), 'engine\n');
+  assert.deepEqual(listConnectedTeams(h.root), ['alpha', 'beta']);
+  await h.supervisor.pollOnce();
+  assert.deepEqual(h.spawned.filter((s) => s.args[1] === 'run').map((s) => s.args[3]).sort(), ['alpha', 'beta']);
+  assert.equal(h.spawned.length, before + 1);
+  // Switching a running team to fetch ends its child.
+  writeFileSync(path.join(h.root, 'run', 'remote-sync.alpha.mode'), 'fetch\n');
+  await h.supervisor.pollOnce();
+  assert.ok(h.spawned[0].child.kills.length > 0, 'the engine of a team switched to fetch was not ended');
+});
+
+// ---- teams that sync on demand: one fetch child per tick ------------------
+
+function fetchHarness(t, options = {}) {
+  const h = harness(t, { teams: [], ...options });
+  addTeam(h.root, 'od');
+  writeFileSync(path.join(h.root, 'run', 'remote-sync.od.mode'), 'fetch\nfrom-now\n');
+  return h;
+}
+
+test('a fetch team gets one fetch child at start, never two at once, and the next one only after the tick', async (t) => {
+  const h = fetchHarness(t);
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 1);
+  assert.equal(h.spawned[0].command, 'bash');
+  assert.deepEqual(h.spawned[0].args.slice(1), ['fetch', 'od', '--bound', '120']);
+  assert.equal(h.state('od').state, 'fetching');
+  // Still running: more polls, even past the tick, start nothing.
+  h.advance(FETCH_TICK_MS * 2);
+  await h.supervisor.pollOnce();
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 1);
+  h.spawned[0].child.die(0);
+  // The interval runs from the start of a round trip: this one began a full tick ago, so the next is due.
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 2);
+  h.spawned[1].child.die(0);
+  assert.equal(h.state('od').state, 'waiting');
+  // Within the tick: nothing. At the tick: one more.
+  h.advance(FETCH_TICK_MS - 1000);
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 2);
+  h.advance(1000);
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 3);
+});
+
+test('a fetch team never gets an engine child, and the engine teams beside it are untouched', async (t) => {
+  const h = fetchHarness(t);
+  addTeam(h.root, 'plain');
+  await h.supervisor.pollOnce();
+  const engines = h.spawned.filter((s) => s.args[1] === 'run');
+  const fetches = h.spawned.filter((s) => s.args[1] === 'fetch');
+  assert.equal(engines.length, 1);
+  assert.equal(engines[0].args[3], 'plain');
+  assert.equal(fetches.length, 1);
+  assert.equal(fetches[0].args[2], 'od');
+});
+
+test('a failed round trip is retried at the next tick with the failure in the state, and a busy one is not a failure', async (t) => {
+  const h = fetchHarness(t);
+  await h.supervisor.pollOnce();
+  h.spawned[0].child.die(1);
+  assert.equal(h.state('od').state, 'backoff');
+  assert.match(h.state('od').reason, /exit 1.*next tick/);
+  assert.equal(h.state('od').failures, 1);
+  h.advance(FETCH_TICK_MS);
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 2);
+  h.spawned[1].child.die(75);
+  assert.equal(h.state('od').state, 'waiting');
+  assert.equal(h.state('od').failures, 0);
+  assert.equal(h.file('od').state, 'waiting');
+});
+
+// A roster/read-position gap owed since unlock (scripts/remote.sh
+// _remote_catch_up_owed) that is still not closed makes this round trip exit
+// 13, not 0 -- but it is NOT a failure: the round trip itself delivered
+// whatever was new. #2350 review: this must advance progress and clear
+// failures exactly like 0/3, and the reason must say what is owed, not
+// "the round trip failed".
+test('exit 13 (a roster/read-position gap owed since unlock) advances progress like 0/3, and is never read as a failure', async (t) => {
+  const h = fetchHarness(t);
+  await h.supervisor.pollOnce();
+  const before = h.clock.t;
+  h.spawned[0].child.die(13);
+  const entry = h.state('od');
+  assert.equal(entry.state, 'waiting');
+  assert.equal(entry.failures, 0);
+  assert.match(entry.reason, /owed/);
+  assert.doesNotMatch(entry.reason, /failed/);
+  assert.equal(Date.parse(h.file('od').last_progress_at), before, 'progress must advance on 13, the same as on 0');
+  assert.equal(h.file('od').state, 'waiting');
+});
+
+test('a fetch team names the same states as the engine: awaiting_unlock, removed, and a server refusal', async (t) => {
+  const h = fetchHarness(t);
+  await h.supervisor.pollOnce();
+  h.spawned[0].child.die(12);
+  assert.equal(h.state('od').state, 'awaiting_unlock');
+  h.advance(FETCH_TICK_MS);
+  await h.supervisor.pollOnce();
+  // Nothing changed in the team's config: not asked again before the unlock retry window.
+  assert.equal(h.spawned.length, 1);
+  h.advance(5 * 60_000);
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 2);
+  writeFileSync(path.join(h.root, 'run', 'remote-sync.od.refusal.json'),
+    `${JSON.stringify({ type: 'sync_refusal', status: 402, code: 'limit-reached', at: new Date(h.clock.t).toISOString() })}\n`);
+  h.spawned[1].child.die(1);
+  assert.equal(h.state('od').state, 'over_limit');
+  h.advance(FETCH_TICK_MS);
+  await h.supervisor.pollOnce();
+  writeFileSync(path.join(h.root, 'run', 'remote-sync.od.refusal.json'),
+    `${JSON.stringify({ type: 'sync_refusal', status: 401, code: 'unauthorized', at: new Date(h.clock.t).toISOString() })}\n`);
+  h.spawned[2].child.die(1);
+  assert.equal(h.state('od').state, 'removed');
+  h.advance(FETCH_TICK_MS * 3);
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 3, 'a removed device is not asked again until it reconnects');
+});
+
+test('a fetch team waiting for its key tries again at once when a key install records a restart request, and starts no engine', async (t) => {
+  const h = fetchHarness(t);
+  await h.supervisor.pollOnce();
+  h.spawned[0].child.die(12);
+  assert.equal(h.state('od').state, 'awaiting_unlock');
+  h.advance(FETCH_TICK_MS);
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 1, 'no request: it waits for the retry window');
+  // the key install asks for a retry (the same file an engine team's install writes)
+  mkdirSync(path.join(h.root, 'run', 'sync-supervisor'), { recursive: true });
+  writeFileSync(path.join(h.root, 'run', 'sync-supervisor', 'od.restart'), `${new Date().toISOString()}\n`);
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 2, 'the request ends the wait: one on-demand round trip');
+  assert.match(h.spawned[1].args.join(' '), /fetch/);
+  assert.doesNotMatch(h.spawned[1].args.join(' '), /\brun\b/, 'a round trip, not an engine');
+  h.spawned[1].child.die(0);
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 2, 'one request is served once: the next round trip is the ordinary tick, not another request');
+});
+
+test('a restart request that arrives inside the tick throttle is kept, and served at the next poll that may run', async (t) => {
+  const h = fetchHarness(t);
+  await h.supervisor.pollOnce();
+  h.spawned[0].child.die(12);
+  assert.equal(h.state('od').state, 'awaiting_unlock');
+  mkdirSync(path.join(h.root, 'run', 'sync-supervisor'), { recursive: true });
+  writeFileSync(path.join(h.root, 'run', 'sync-supervisor', 'od.restart'), `${new Date().toISOString()}\n`);
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 1, 'inside the tick throttle nothing starts yet');
+  h.advance(FETCH_TICK_MS);
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 2, 'the request was kept, not lost');
+});
+
+test('a round trip that outlives its bound is ended, and one for a team switched back to the engine is ended too', async (t) => {
+  const h = fetchHarness(t);
+  await h.supervisor.pollOnce();
+  h.advance(150_000);
+  await h.supervisor.pollOnce();
+  assert.deepEqual(h.spawned[0].child.kills, ['SIGTERM']);
+  h.advance(5_000);
+  await h.supervisor.pollOnce();
+  assert.deepEqual(h.spawned[0].child.kills, ['SIGTERM', 'SIGKILL']);
+  h.spawned[0].child.die(null, 'SIGKILL');
+  h.advance(FETCH_TICK_MS);
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 2);
+  writeFileSync(path.join(h.root, 'run', 'remote-sync.od.mode'), 'engine\n');
+  await h.supervisor.pollOnce();
+  assert.ok(h.spawned[1].child.kills.includes('SIGTERM'));
+});
+
+test('without agmsgd mode no fetch child starts', async (t) => {
+  const h = fetchHarness(t, { mode: 'standalone' });
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 0);
+});
+
+test('a fetch child is started as a process group leader and stopped as a group, TERM first and KILL after the grace', async (t) => {
+  const h = fetchHarness(t);
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned[0].opts.detached, true);
+  const pid = h.spawned[0].child.pid;
+  // The engine goes back to standalone mode: the fetch child is asked to stop...
+  writeFileSync(path.join(h.root, 'run', 'sync-mode'), 'standalone\n');
+  await h.supervisor.pollOnce();
+  assert.deepEqual(h.groupSignals, [[pid, 'SIGTERM']]);
+  // ...and, when it ignores that, killed on a later poll once the grace has passed. Not before.
+  h.advance(4_000);
+  await h.supervisor.pollOnce();
+  assert.deepEqual(h.groupSignals, [[pid, 'SIGTERM']]);
+  h.advance(2_000);
+  await h.supervisor.pollOnce();
+  assert.deepEqual(h.groupSignals, [[pid, 'SIGTERM'], [pid, 'SIGKILL']]);
+  await h.supervisor.pollOnce();
+  assert.equal(h.groupSignals.length, 2, 'a child is killed once');
+});
+
+test('a fetch team switched to the engine, or removed from the list, has its running round trip stopped the same way', async (t) => {
+  const h = fetchHarness(t);
+  await h.supervisor.pollOnce();
+  const pid = h.spawned[0].child.pid;
+  writeFileSync(path.join(h.root, 'run', 'remote-sync.od.mode'), 'engine\n');
+  await h.supervisor.pollOnce();
+  assert.deepEqual(h.groupSignals.at(0), [pid, 'SIGTERM']);
+  h.advance(6_000);
+  await h.supervisor.pollOnce();
+  assert.deepEqual(h.groupSignals.at(-1), [pid, 'SIGKILL']);
+});
+
+test('stopping agmsgd ends a running round trip, and kills it when it does not end', async (t) => {
+  const h = fetchHarness(t, { supervisor: { now: Date.now, limits: { KILL_GRACE_MS: 60 } } });
+  await h.supervisor.pollOnce();
+  const pid = h.spawned[0].child.pid;
+  h.spawned[0].child.autoExit = false;
+  const done = h.supervisor.stop();
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  await done;
+  assert.deepEqual(h.groupSignals.map((entry) => entry[1]), ['SIGTERM', 'SIGKILL']);
+  assert.ok(h.groupSignals.every((entry) => entry[0] === pid));
+});
+
+test('the fetch interval is the operator\'s sync.fetch_interval_seconds, 10 to 3600, and the default otherwise', async (t) => {
+  const h = fetchHarness(t);
+  assert.equal(fetchIntervalMs(h.root), FETCH_TICK_MS);
+  const config = path.join(h.root, 'db', 'config.yaml');
+  mkdirSync(path.join(h.root, 'db'), { recursive: true });
+  const write = (body) => writeFileSync(config, body);
+  write('delivery:\n  monitor:\n    x: 1\n\nsync:\n  fetch_interval_seconds: 20 # seconds\n');
+  assert.equal(fetchIntervalMs(h.root), 20_000);
+  for (const bad of ['5', '4000', 'abc', '']) {
+    write(`sync:\n  fetch_interval_seconds: ${bad}\n`);
+    assert.equal(fetchIntervalMs(h.root), FETCH_TICK_MS, bad);
+  }
+  write('other:\n  fetch_interval_seconds: 20\n');
+  assert.equal(fetchIntervalMs(h.root), FETCH_TICK_MS, 'only the sync section counts');
+  // Read again at each tick: a change needs no restart.
+  write('sync:\n  fetch_interval_seconds: 20\n');
+  await h.supervisor.pollOnce();
+  h.spawned[0].child.die(0);
+  h.advance(19_000);
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 1);
+  h.advance(1_000);
+  await h.supervisor.pollOnce();
+  assert.equal(h.spawned.length, 2);
+});
+
+test('a stop signals the whole tree: the process group on POSIX, taskkill /T on Windows', () => {
+  const calls = [];
+  defaultSignalGroup(4242, 'SIGTERM', { platform: 'linux', kill: (...args) => calls.push(['kill', ...args]) });
+  defaultSignalGroup(4242, 'SIGKILL', { platform: 'darwin', kill: (...args) => calls.push(['kill', ...args]) });
+  defaultSignalGroup(4242, 'SIGTERM', { platform: 'win32', run: (...args) => calls.push(['run', args[0], args[1]]) });
+  defaultSignalGroup(4242, 'SIGKILL', { platform: 'win32', run: (...args) => calls.push(['run', args[0], args[1]]) });
+  assert.deepEqual(calls, [
+    ['kill', -4242, 'SIGTERM'], ['kill', -4242, 'SIGKILL'],
+    ['run', 'taskkill', ['/PID', '4242', '/T']], ['run', 'taskkill', ['/PID', '4242', '/T', '/F']],
+  ]);
+});
+
+// ---- a wait on a server-bound fetch-mode team holds the engine ---------------
+
+const runs = (h) => h.spawned.filter((s) => s.args[1] === 'run');
+const fetchesOf = (h) => h.spawned.filter((s) => s.args[1] === 'fetch');
+// The stamp an engine writes names its process (AGMSG_SYNC_ENGINE_ID, set by the supervisor at spawn);
+// engineId: null writes one with no name, as a direct once or fetch run does.
+const writeStamp = (h, team, at, durationMs, engineId = undefined) => {
+  const latest = runs(h).filter((s) => s.args[3] === team).at(-1);
+  const id = engineId === undefined ? latest?.opts?.env?.AGMSG_SYNC_ENGINE_ID : engineId;
+  writeFileSync(path.join(h.root, 'run', `remote-sync.${team}.cycles.json`), JSON.stringify({ type: 'sync_cycle_stamp', first_success_at: at, last_success_at: at, last_duration_ms: durationMs, ...(id ? { engine_id: id } : {}) }));
+};
+
+test('an open wait runs the team engine instead of the fetch child, and never both at once', async (t) => {
+  const h = fetchHarness(t);
+  await h.supervisor.pollOnce();
+  assert.equal(fetchesOf(h).length, 1);
+  const release = h.supervisor.holdEngine('od');
+  // The fetch child is still running: it is asked to end first, and no engine starts beside it.
+  await h.supervisor.pollOnce();
+  assert.equal(runs(h).length, 0);
+  assert.ok(fetchesOf(h)[0].child.kills.length > 0 || h.groupSignals.length > 0, 'the running fetch child was not asked to end');
+  fetchesOf(h)[0].child.die(0);
+  await h.supervisor.pollOnce();
+  assert.equal(runs(h).length, 1);
+  assert.deepEqual(runs(h)[0].args.slice(1), ['run', '--team', 'od', '--interval', '15']);
+  assert.equal(fetchesOf(h).length, 1, 'no further fetch child while the engine is held');
+  h.advance(FETCH_TICK_MS * 3);
+  await h.supervisor.pollOnce();
+  assert.equal(fetchesOf(h).length, 1);
+  assert.equal(runs(h).length, 1);
+  release();
+});
+
+test('after the last wait ends the engine runs for the grace, then stops and the fetch ticks resume; a wait inside the grace reuses the child', async (t) => {
+  const h = fetchHarness(t);
+  const first = h.supervisor.holdEngine('od');
+  await h.supervisor.pollOnce();
+  assert.equal(runs(h).length, 1);
+  const engine = runs(h)[0].child;
+  first();
+  h.advance(10_000);
+  await h.supervisor.pollOnce();
+  assert.equal(engine.kills.length, 0, 'the engine was stopped inside the grace');
+  // A wait opening inside the grace reuses the running child.
+  const second = h.supervisor.holdEngine('od');
+  h.advance(60_000);
+  await h.supervisor.pollOnce();
+  assert.equal(runs(h).length, 1);
+  assert.equal(engine.kills.length, 0);
+  second();
+  h.advance(31_000);
+  await h.supervisor.pollOnce();
+  assert.ok(engine.kills.includes('SIGTERM'), 'the engine was not stopped after the grace');
+  engine.die(0, 'SIGTERM');
+  await h.supervisor.pollOnce();
+  assert.equal(fetchesOf(h).length, 1, 'the plain fetch ticks resume once the engine has ended');
+  assert.equal(runs(h).length, 1);
+});
+
+test('a team without a server binding or in engine mode is not affected by holdEngine', async (t) => {
+  const h = harness(t, { teams: ['alpha'] });
+  await h.supervisor.pollOnce();
+  assert.equal(runs(h).length, 1);
+  const release = h.supervisor.holdEngine('alpha');
+  release();
+  h.advance(60_000);
+  await h.supervisor.pollOnce();
+  assert.equal(runs(h)[0].child.kills.length, 0, 'an engine-mode team keeps its engine whatever a wait does');
+  // holdEngine for a team that is not connected starts nothing.
+  const none = h.supervisor.holdEngine('nobody');
+  await h.supervisor.pollOnce();
+  assert.equal(runs(h).length, 1);
+  none();
+});
+
+test('roundSince: only a round that began after the question and completed on this engine process counts', async (t) => {
+  const h = fetchHarness(t);
+  const release = h.supervisor.holdEngine('od');
+  assert.equal(h.supervisor.roundSince('od', 0).ok, false, 'no engine yet');
+  await h.supervisor.pollOnce();
+  const startedAt = h.clock.t;
+  assert.equal(h.supervisor.roundSince('od', startedAt).ok, false, 'a running engine with no completed round');
+  const iso = (ms) => new Date(ms).toISOString();
+  // A round from before this engine process started.
+  writeStamp(h, 'od', iso(startedAt - 5_000), 1_000);
+  assert.equal(h.supervisor.roundSince('od', startedAt - 100_000).ok, false, 'a stamp from an earlier engine process');
+  // Completed after the engine started, but began before the question.
+  h.advance(20_000);
+  const asked = h.clock.t;
+  writeStamp(h, 'od', iso(asked + 2_000), 5_000);
+  const early = h.supervisor.roundSince('od', asked);
+  assert.equal(early.ok, false, 'a round that began before the question');
+  // Began after the question and completed.
+  h.advance(10_000);
+  writeStamp(h, 'od', iso(h.clock.t), 2_000);
+  const ok = h.supervisor.roundSince('od', asked);
+  assert.equal(ok.ok, true);
+  assert.equal(ok.completed_at, iso(h.clock.t));
+  // A stamp that cannot say how long the round took proves nothing.
+  writeFileSync(path.join(h.root, 'run', 'remote-sync.od.cycles.json'), JSON.stringify({ type: 'sync_cycle_stamp', last_success_at: iso(h.clock.t), engine_id: runs(h).at(-1).opts.env.AGMSG_SYNC_ENGINE_ID }));
+  assert.equal(h.supervisor.roundSince('od', asked).ok, false);
+  // An engine that is failing (named state) completes nothing.
+  writeStamp(h, 'od', iso(h.clock.t), 1_000);
+  writeFileSync(path.join(h.root, 'run', 'remote-sync.od.refusal.json'), JSON.stringify({ at: iso(h.clock.t + 1), status: 429, code: 'rate_limited' }));
+  await h.supervisor.pollOnce();
+  assert.equal(h.supervisor.roundSince('od', asked).ok, false, 'an engine in a refused state does not count');
+  release();
+});
+
+test('the wait chain with the real supervisor: the engine is held for the wait, and nothing is said only after a round that began after the question', async (t) => {
+  const { createServerAwareWait } = await import('../scripts/daemon/agent-wait-cover.mjs');
+  const { createWaitRegistry } = await import('../scripts/daemon/agent-wait.mjs');
+  const h = fetchHarness(t);
+  const NOTHING = { type: 'nothing', checked_at: 'x' };
+  const w = createServerAwareWait({ check: async () => NOTHING, isServerBound: () => true, sync: () => h.supervisor });
+  let slept = 0;
+  const reg = createWaitRegistry({
+    check: w.check, hold: w.hold, pollMs: 1000, now: () => h.clock.t, isoNow: () => new Date(h.clock.t).toISOString(),
+    sleep: async (ms) => {
+      slept += 1; h.advance(ms);
+      await h.supervisor.pollOnce();
+      // The engine completes a round that began after the question, on its second sleep.
+      if (slept === 2) writeStamp(h, 'od', new Date(h.clock.t).toISOString(), 500);
+    },
+  });
+  const answers = [];
+  const ctx = { closed: false, respond: (o) => answers.push(o), onClose: () => () => {} };
+  await reg.onWait({ team: 'od', member: 'me', timeout_ms: 30_000 }, ctx);
+  for (let i = 0; i < 400 && answers.length === 0; i += 1) await new Promise((r) => setImmediate(r));
+  assert.equal(runs(h).length, 1, 'the engine was started for the wait');
+  assert.equal(answers[0]?.type, 'nothing');
+  // The wait is over: the engine is released and stops after the grace.
+  h.advance(40_000);
+  await h.supervisor.pollOnce();
+  assert.ok(runs(h)[0].child.kills.includes('SIGTERM'));
+});
+
+test('an engine started for a wait on an on-demand team is told to keep the read-state round to once a minute; an engine-mode team is not', async (t) => {
+  const h = fetchHarness(t);
+  addTeam(h.root, 'plain');
+  const release = h.supervisor.holdEngine('od');
+  await h.supervisor.pollOnce();
+  const od = runs(h).find((s) => s.args[3] === 'od');
+  const plain = runs(h).find((s) => s.args[3] === 'plain');
+  assert.equal(od.opts.env.AGMSG_SYNC_READ_STATE_IDLE_MS, '1');
+  assert.deepEqual(od.args.slice(1), ['run', '--team', 'od', '--interval', '15']);
+  assert.deepEqual(plain.args.slice(1), ['run', '--team', 'plain']);
+  assert.equal(plain.opts.env.AGMSG_SYNC_READ_STATE_IDLE_MS, undefined);
+  release();
+});
+
+test('roundSince: a round written by anything but this engine process does not count (a direct once or fetch run, an earlier holder)', async (t) => {
+  const h = fetchHarness(t);
+  const release = h.supervisor.holdEngine('od');
+  await h.supervisor.pollOnce();
+  const first = runs(h).at(-1).opts.env.AGMSG_SYNC_ENGINE_ID;
+  assert.match(first, /^[0-9a-f]{16}$/);
+  const iso = (ms) => new Date(ms).toISOString();
+  const asked = h.clock.t;
+  h.advance(10_000);
+  // An unrelated writer (no engine name) updates the shared stamp after the question.
+  writeStamp(h, 'od', iso(h.clock.t), 1_000, null);
+  assert.equal(h.supervisor.roundSince('od', asked).ok, false, 'a stamp with no engine name');
+  // Another process's name.
+  writeStamp(h, 'od', iso(h.clock.t), 1_000, 'ffffffffffffffff');
+  assert.equal(h.supervisor.roundSince('od', asked).ok, false, 'a stamp naming another engine');
+  // This engine's own round counts.
+  writeStamp(h, 'od', iso(h.clock.t), 1_000, first);
+  assert.equal(h.supervisor.roundSince('od', asked).ok, true);
+  // A holder change: the engine is stopped and a new one started; the old one's stamp is not evidence.
+  release();
+  h.advance(31_000);
+  await h.supervisor.pollOnce();
+  runs(h).length; // the first engine is told to stop after the grace
+  h.spawned.filter((s) => s.args[1] === 'run').at(-1).child?.die?.(0, 'SIGTERM');
+  await h.supervisor.pollOnce();
+  const release2 = h.supervisor.holdEngine('od');
+  await h.supervisor.pollOnce();
+  fetchesOf(h).at(-1)?.child?.die?.(0, 'SIGTERM');
+  await h.supervisor.pollOnce();
+  const second = runs(h).at(-1).opts.env.AGMSG_SYNC_ENGINE_ID;
+  assert.notEqual(second, first);
+  const asked2 = h.clock.t;
+  h.advance(5_000);
+  writeStamp(h, 'od', iso(h.clock.t), 1_000, first);
+  assert.equal(h.supervisor.roundSince('od', asked2).ok, false, 'the stamp of the previous holder');
+  writeStamp(h, 'od', iso(h.clock.t), 1_000, second);
+  assert.equal(h.supervisor.roundSince('od', asked2).ok, true);
+  release2();
+});
+
 test('an engine that ends with a stated error: status shows that line; a line with a URL or a secret-shaped word is not copied', async (t) => {
   const h = harness(t);
   await h.supervisor.pollOnce();
@@ -514,6 +1127,58 @@ test('an engine that ends with a stated error: status shows that line; a line wi
   h.spawned[1].child.die(1);
   assert.doesNotMatch(h.state().reason, /could not reach|:\/\//);
   assert.match(h.state().reason, /exit 1\); again in/);
+});
+
+function refuse(h, team, status, code = 'unauthenticated') {
+  writeFileSync(path.join(h.root, 'run', `remote-sync.${team}.refusal.json`), `${JSON.stringify({ type: 'sync_refusal', status, code, at: new Date(h.clock.t).toISOString() })}\n`);
+}
+
+test('a 401 or 410 from a self-hosted server is a refusal the engine waits on: it keeps running, nothing ends it, and status names the answer', async (t) => {
+  for (const status of [401, 410]) {
+    const h = harness(t, { supervisor: { limits: { STALL_MS: 60_000 } } });
+    addTeam(h.root, 'alpha', { endpoint: SELF_HOSTED_ENDPOINT });
+    await h.supervisor.pollOnce();
+    const child = h.spawned[0].child;
+    refuse(h, 'alpha', status);
+    h.advance(10 * 60_000);
+    await h.supervisor.pollOnce();
+    assert.equal(h.state().state, 'refused');
+    assert.match(h.state().reason, new RegExp(`the server answered ${status}`));
+    assert.deepEqual(child.kills, [], 'the engine is not ended');
+    assert.equal(h.spawned.length, 1);
+    for (let n = 0; n < 3; n += 1) { h.advance(24 * 60 * 60_000); await h.supervisor.pollOnce(); }
+    assert.equal(h.state().state, 'refused', 'it stays a refusal, never a removed device');
+  }
+});
+
+test('a 401 or 410 from agmsg cloud is a removed device: the engine is ended and not started again', async (t) => {
+  for (const status of [401, 410]) {
+    const h = harness(t, { supervisor: { limits: { STALL_MS: 60_000 } } });
+    await h.supervisor.pollOnce();
+    const child = h.spawned[0].child;
+    child.autoExit = true;
+    refuse(h, 'alpha', status);
+    h.advance(1000);
+    await h.supervisor.pollOnce();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(h.state().state, 'removed');
+    assert.match(h.state().reason, /removed by the server/);
+    assert.deepEqual(child.kills, ['SIGTERM']);
+    for (let n = 0; n < 3; n += 1) { h.advance(24 * 60 * 60_000); await h.supervisor.pollOnce(); }
+    assert.equal(h.spawned.length, 1);
+  }
+});
+
+test('a self-hosted server that answers device_replaced is still a removed device; a credential of the agmsg-cloud CLI makes a server agmsg cloud', async (t) => {
+  assert.equal(classifyRefusal({ status: 401, code: 'device_replaced' }, { cloud: false }).state, 'removed');
+  const home = mkdtempSync(path.join(tmpdir(), 'agmsgd-cloud-home-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  writeFileSync(path.join(home, 'credentials.json'), `${JSON.stringify({ 'https://sync.example.org': { token: 'x' } })}\n`);
+  assert.equal(isAgmsgCloudEndpoint(SELF_HOSTED_ENDPOINT, { AGMSG_CLOUD_HOME: home }), true);
+  assert.equal(isAgmsgCloudEndpoint('https://other.example.org/t/x', { AGMSG_CLOUD_HOME: home }), false);
+  assert.equal(isAgmsgCloudEndpoint('https://other.agmsg.cloud/t/x', { AGMSG_CLOUD_HOME: path.join(home, 'none') }), true);
+  assert.equal(isAgmsgCloudEndpoint('https://notagmsg.cloud/t/x', { AGMSG_CLOUD_HOME: path.join(home, 'none') }), false);
+  assert.equal(isAgmsgCloudEndpoint('https://user@agmsg.cloud:8443/t/x', { AGMSG_CLOUD_HOME: path.join(home, 'none') }), true);
 });
 
 // A user unit for alpha under <root>/home/.config/systemd/user that runs `scripts` (this install's
@@ -766,7 +1431,13 @@ test('on Windows the engine is started as node itself, with what remote-sync.sh 
   assert.equal(opts.env.AGMSG_SYNC_TRUST_DIR, path.join(h.root, 'run', 'remote-trust'));
   assert.equal(opts.env.AGMSG_SYNC_DRIVER, path.join(h.root, 'scripts', 'internal', 'storage-sync-driver.sh'));
   assert.equal(opts.env.AGMSG_SYNC_NODE_BIN, process.execPath);
-  assert.equal(opts.env.AGMSG_SYNC_CIPHER_HELPER, path.join(h.root, 'scripts', 'internal', 'sync-cipher.mjs'));
+  assert.equal(opts.env.AGMSG_SYNC_CIPHER_HELPER, path.join(h.root, 'scripts', 'internal', 'sync-cipher-cli.mjs'));
+  // The helper path names a file with an entry point: given a request it
+  // cannot parse it fails loudly, where a library file ends with exit 0 and no
+  // output and every push cycle would then seal nothing.
+  const helper = spawnSync(process.execPath, [path.join(import.meta.dirname, '..', 'scripts', 'internal', 'sync-cipher-cli.mjs'), 'seal'], { input: 'not json', encoding: 'utf8', timeout: 20000 });
+  assert.equal(path.basename(opts.env.AGMSG_SYNC_CIPHER_HELPER), 'sync-cipher-cli.mjs');
+  assert.equal(helper.status, 1, helper.stderr);
   assert.equal(opts.env.NODE_EXTRA_CA_CERTS, 'C:\\ca.pem');
   assert.equal(opts.env.AGMSG_SYNC_SUPERVISED, 'agmsgd');
   // AGMSG_NODE chooses the node, as remote-sync.sh's agmsg_resolve_node does.

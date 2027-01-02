@@ -1,17 +1,17 @@
 #!/usr/bin/env node
 
-import { createPrivateKey, createPublicKey, timingSafeEqual } from "node:crypto";
+import { createHash, createPrivateKey, createPublicKey, timingSafeEqual } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { spawn, spawnSync } from "node:child_process";
 // Namespace import, not `{ tmpdir, availableParallelism }`: availableParallelism
 // only exists from Node 18.14, and a missing NAMED export is a link error that
 // would break every seal, not just the batch path. Looked up defensively below.
 import * as nodeOs from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import process from "node:process";
-import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { Worker, isMainThread, parentPort, threadId, workerData } from "node:worker_threads";
+import { JS_AGE_VERSION, ageMode, jsDecrypt, jsEncryptSync } from "./age-lib.mjs";
 import { parseStrictJson } from "./strict-jsonl.mjs";
 import { ROSTER_KINDS } from "./wire-kinds.mjs";
 
@@ -218,12 +218,58 @@ function canonicalRosterMutation(projection) {
   }), "utf8");
 }
 
+// A roster snapshot is the member list as of one sequence, under one key
+// epoch -- not a mutation, so it does not join canonicalRosterMutation's
+// union. `epoch` and `sequence` share canonicalRosterMutation's key_rotated
+// epoch shape (canonical decimal, no leading zero): both are small ordinal
+// counters read without arithmetic, never summed or diffed, so there is no
+// reason to give them a different shape from each other or from an existing
+// one in this file. `members` must be sorted ascending and duplicate-free by
+// `member_id` -- the server cannot check this (the blob is opaque to it), so
+// a reader that trusted an unsorted or duplicate list could be made to see
+// two different rosters depending on which occurrence of a repeated id it
+// processed last.
+function canonicalRosterSnapshot(projection) {
+  if (!projection || Array.isArray(projection) || typeof projection !== "object" ||
+      projection.kind !== "roster_snapshot" ||
+      !EPOCH_REVISION.test(projection.epoch ?? "") ||
+      !EPOCH_REVISION.test(projection.sequence ?? "") ||
+      !Array.isArray(projection.members) || projection.members.length > 1000) {
+    malformed("roster snapshot projection is invalid");
+  }
+  const extraKeys = Object.keys(projection).filter((key) =>
+    !["kind", "epoch", "sequence", "members"].includes(key));
+  if (extraKeys.length > 0) malformed("roster snapshot projection is invalid");
+  let previousId = null;
+  const members = projection.members.map((member) => {
+    if (!member || Array.isArray(member) || typeof member !== "object" ||
+        !UUID_V7.test(member.member_id ?? "")) {
+      malformed("roster snapshot projection is invalid");
+    }
+    const memberKeys = Object.keys(member).filter((key) => key !== "member_id" && key !== "name");
+    if (memberKeys.length > 0) malformed("roster snapshot projection is invalid");
+    requireName(member.name, "name");
+    if (previousId !== null && member.member_id <= previousId) {
+      malformed("roster snapshot members must be sorted by member_id with no duplicates");
+    }
+    previousId = member.member_id;
+    return { member_id: member.member_id, name: member.name };
+  });
+  return Buffer.from(JSON.stringify({
+    kind: "roster_snapshot",
+    epoch: projection.epoch,
+    sequence: projection.sequence,
+    members,
+  }), "utf8");
+}
+
 // Legacy message plaintext has no discriminator and remains canonical forever.
 // Only new union branches carry `kind`; requiring it for messages would make
 // every existing sealed blob unreadable.
 function canonicalProjection(projection) {
-  return projection?.kind === undefined ?
-    canonicalMessage(projection) : canonicalRosterMutation(projection);
+  if (projection?.kind === undefined) return canonicalMessage(projection);
+  if (projection.kind === "roster_snapshot") return canonicalRosterSnapshot(projection);
+  return canonicalRosterMutation(projection);
 }
 
 // Roster mutations keep the closed-field contract: only their own kind, name,
@@ -270,6 +316,11 @@ function parseCanonicalProjection(bytes) {
     }
     return fields.body.includes("\u0000") ?
       { ...fields, body: "", body_hex: Buffer.from(fields.body, "utf8").toString("hex") } : fields;
+  }
+  if (value.kind === "roster_snapshot") {
+    canonicalRosterSnapshot(value);
+    assertKnownFields(value, ["kind", "epoch", "sequence", "members"], "roster snapshot projection");
+    return value;
   }
   canonicalRosterMutation(value);
   assertKnownFields(value, ROSTER_MUTATION_FIELDS[value.kind], "roster mutation projection");
@@ -636,6 +687,13 @@ function runAgeAsync(args, input) {
 }
 
 async function runAgeWithIdentity(ageFile, identityBytes) {
+  if (ageMode() === "js") {
+    try {
+      return { status: 0, stdout: await jsDecrypt(identityBytes.toString("utf8"), ageFile), stderr: Buffer.alloc(0) };
+    } catch (error) {
+      return { status: 1, stdout: Buffer.alloc(0), stderr: Buffer.from(String(error?.message ?? error)) };
+    }
+  }
   await decryptSlot();
   let ciphertextPath = null;
   try {
@@ -650,6 +708,7 @@ async function runAgeWithIdentity(ageFile, identityBytes) {
 }
 
 export function ageExecutableVersion() {
+  if (ageMode() === "js") return JS_AGE_VERSION;
   const result = runAge(["--version"], Buffer.alloc(0));
   if (result.status !== 0) throw new CipherStateError("unsupported_cipher", "age executable failed preflight");
   return result.stdout.toString("utf8").trim();
@@ -677,16 +736,24 @@ function sealAge(input) {
     cipher: "age-v1",
     key_id: input.key_id,
   }, input.projection);
-  const args = input.recipients.flatMap((recipient) => ["--recipient", recipient]);
-  const result = runAge(args, frame);
-  if (result.status !== 0) throw new Error(`age encryption failed: ${result.stderr.toString("utf8").trim()}`);
-  if (result.stdout.length > input.max_blob_bytes || result.stdout.length > MAX_BLOB_BYTES) {
+  let sealed;
+  if (ageMode() === "js") {
+    try { sealed = jsEncryptSync(input.recipients, frame); } catch (error) {
+      throw new Error(`age encryption failed: ${error?.message ?? error}`);
+    }
+  } else {
+    const args = input.recipients.flatMap((recipient) => ["--recipient", recipient]);
+    const result = runAge(args, frame);
+    if (result.status !== 0) throw new Error(`age encryption failed: ${result.stderr.toString("utf8").trim()}`);
+    sealed = result.stdout;
+  }
+  if (sealed.length > input.max_blob_bytes || sealed.length > MAX_BLOB_BYTES) {
     throw rowLocal(new CipherStateError("malformed", "encrypted age file exceeds max_blob_bytes"));
   }
-  if (validateAgeHeader(result.stdout).x25519StanzaCount !== input.recipients.length) {
+  if (validateAgeHeader(sealed).x25519StanzaCount !== input.recipients.length) {
     malformed("age recipient stanza count differs from the manifest");
   }
-  return { v: 1, cipher: "age-v1", key_id: input.key_id, blob: result.stdout.toString("base64") };
+  return { v: 1, cipher: "age-v1", key_id: input.key_id, blob: sealed.toString("base64") };
 }
 
 export const cipherProfiles = Object.freeze({
@@ -722,7 +789,7 @@ export function sealEnvelope(input) {
 // Steady-state sends never take the parallel path: sealBatchParallelism returns
 // 1 below MIN_REQUESTS_PER_WORKER, and 1 means "seal on this thread", which is
 // the pre-existing sequential code down to the call.
-const MAX_BATCH_REQUESTS = 10_000;
+export const MAX_BATCH_REQUESTS = 10_000;
 const MIN_REQUESTS_PER_WORKER = 8;
 // How much of a streamed batch the helper holds at once. The count keeps a
 // typical page (small bodies) in one window so the pool never drains mid-page;
@@ -944,7 +1011,72 @@ export async function openEnvelope(input) {
   return profile.open(input);
 }
 
-async function readStdin() {
+// A roster snapshot has no message of its own to bind to -- team_id alone
+// would let a sealed snapshot from one (epoch, sequence) slot be replayed
+// into another, since every snapshot for a team shares the same row. The
+// wire_id is deterministic rather than random precisely so the reader can
+// recompute it from the row it just read (team_id, epoch, sequence) and
+// have openEnvelope's existing binding check -- the one that already
+// protects a message's wire_id -- reject a swapped row as a mismatch,
+// rather than inventing a second check.
+export function rosterSnapshotWireId(teamId, epoch, sequence) {
+  const digest = createHash("sha256")
+    .update("agmsg-roster-snapshot\0")
+    .update(String(teamId))
+    .update("\0")
+    .update(String(epoch))
+    .update("\0")
+    .update(String(sequence))
+    .digest();
+  const bytes = Buffer.from(digest.subarray(0, 16));
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = bytes.toString("hex");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+// The roster-snapshot route stores a bare `blob` -- no envelope wrapper
+// alongside it, unlike a message -- so the envelope sealEnvelope/openEnvelope
+// already produce is itself base64'd into that one field, exactly as the
+// design calls for reusing them as-is rather than inventing a second wire
+// shape. `epoch` and `sequence` travel outside this blob (the route's own
+// columns), which is why the binding recomputes the wire_id from them
+// instead of trusting anything inside the sealed bytes.
+export function sealRosterSnapshot({ teamId, epoch, sequence, cipher, keyId, recipients,
+  maxBlobBytes, protocolVersion, projection }) {
+  const wireId = rosterSnapshotWireId(teamId, epoch, sequence);
+  const envelope = sealEnvelope({
+    type: "sync_seal",
+    envelope_v: 1,
+    cipher,
+    key_id: keyId ?? null,
+    recipients: recipients ?? [],
+    max_blob_bytes: maxBlobBytes,
+    wire_id: wireId,
+    team_id: teamId,
+    protocol_version: protocolVersion,
+    projection,
+  });
+  return Buffer.from(JSON.stringify(envelope), "utf8").toString("base64");
+}
+
+export async function openRosterSnapshot({ teamId, epoch, sequence, blob,
+  protocolVersion, identityFile, expectedRecipients, maxBlobBytes }) {
+  let envelope;
+  try {
+    envelope = JSON.parse(Buffer.from(blob, "base64").toString("utf8"));
+  } catch {
+    malformed("roster snapshot blob is not a sealed envelope");
+  }
+  const wireId = rosterSnapshotWireId(teamId, epoch, sequence);
+  return openEnvelope({
+    envelope, protocol_version: protocolVersion, team_id: teamId, wire_id: wireId,
+    identity_file: identityFile, expected_recipients: expectedRecipients,
+    max_blob_bytes: maxBlobBytes,
+  });
+}
+
+export async function readStdin() {
   // Collect the bytes and decode once: converting each chunk on its own splits a
   // multi-byte character that straddles a chunk boundary into U+FFFD.
   const chunks = [];
@@ -957,7 +1089,7 @@ async function readStdin() {
 // PROGRESS_MIN_TOTAL stays silent. stdout carries the results, so this goes to
 // stderr. `total` is what the caller said it would send — the batch is read as
 // a stream, so the helper itself never knows the count up front.
-function progressReporter(total) {
+export function progressReporter(total) {
   if (!Number.isInteger(total) || total < PROGRESS_MIN_TOTAL) return () => {};
   const step = Math.max(1, Math.floor(total / PROGRESS_STEPS));
   let done = 0;
@@ -996,45 +1128,20 @@ export async function* sealBatchWindows(lines, limits = {}) {
   if (window.length > 0) yield window;
 }
 
-async function cli() {
-  if (process.argv[2] === "seal") {
-    process.stdout.write(`${JSON.stringify(sealEnvelope(JSON.parse(await readStdin())))}\n`);
-    return;
-  }
-  if (process.argv[2] !== "seal-batch") {
-    throw new Error("usage: sync-cipher.mjs seal | seal-batch [expected-count]");
-  }
-  const expected = process.argv[3] === undefined ? null : Number(process.argv[3]);
-  if (expected !== null && (!Number.isInteger(expected) || expected < 0 ||
-      expected > MAX_BATCH_REQUESTS)) {
-    throw new Error(`seal-batch accepts at most ${MAX_BATCH_REQUESTS} requests`);
-  }
-  const onProgress = progressReporter(expected);
-  let base = 0;
-  // Per-request failures are results, not an exit code: the caller commits the
-  // envelopes that succeeded and retries the rest on its next cycle.
-  for await (const window of sealBatchWindows(
-    createInterface({ input: process.stdin, crlfDelay: Infinity }))) {
-    if (base + window.length > MAX_BATCH_REQUESTS) {
-      throw new Error(`seal-batch accepts at most ${MAX_BATCH_REQUESTS} requests`);
-    }
-    const offset = base;
-    await runSealBatch(window, {
-      // The window is an implementation detail of how much is held at once;
-      // callers index results against what they sent.
-      onResult: (result) => process.stdout.write(`${JSON.stringify(
-        { type: "sync_seal_result", ...result, index: offset + result.index })}\n`),
-      onProgress,
-    });
-    base += window.length;
-  }
-}
-
 if (!isMainThread && workerData?.role === SEAL_WORKER_ROLE) {
   sealWorkerMain();
-} else if (isMainThread && ["seal", "seal-batch"].includes(process.argv[2])) {
-  cli().catch((error) => {
-    process.stderr.write(`${error.state ? `${error.state}: ` : ""}${error.message}\n`);
-    process.exitCode = 1;
-  });
+}
+
+// A sync engine that was already running when an update replaced these files
+// keeps the helper path it was started with in its environment, and that path
+// is this file. Run as a program with seal or seal-batch, forward to the
+// command line that now lives in sync-cipher-cli.mjs. The file name is part of
+// the test, so a bundle that carries this module (its own name differs) never
+// forwards, and the specifier is not a string literal, so the bundler does not
+// follow it either.
+if (isMainThread && ["seal", "seal-batch"].includes(process.argv[2]) &&
+    basename(process.argv[1] ?? "") === "sync-cipher.mjs" &&
+    basename(fileURLToPath(import.meta.url)) === "sync-cipher.mjs") {
+  const cliFile = "./sync-cipher-cli.mjs";
+  import(new URL(cliFile, import.meta.url).href);
 }

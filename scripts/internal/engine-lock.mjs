@@ -153,21 +153,39 @@ export function acquireEngineLock({ runDir, team, supervisor = null, isAlive = d
       if (error?.code !== "EEXIST") throw error;
       let age = 0;
       try { age = now() - statSync(mutex).mtimeMs; } catch { /* gone */ }
-      if (age > TAKEOVER_STALE_MS) { try { rmdirSync(mutex); } catch { /* another contender did */ } }
+      if (age > TAKEOVER_STALE_MS) {
+        // The holder may only be slow, so its claim is withdrawn first: it checks the claim is
+        // still its own right before it replaces anything (below), and finds it gone.
+        try { unlinkSync(`${mutex}/owner`); } catch { /* none, or gone */ }
+        try { rmdirSync(mutex); } catch { /* another contender did */ }
+      }
       continue;
     }
+    // The directory is claimed with this contender's token, so a stalled holder can tell
+    // afterwards whether the claim was taken from it.
+    try { writeFileSync(`${mutex}/owner`, token, { mode: 0o600 }); }
+    catch { try { rmdirSync(mutex); } catch { /* gone */ } continue; }
+    const stillMine = () => { try { return readFileSync(`${mutex}/owner`, "utf8") === token; } catch { return false; } };
     try {
-      const again = readRecord(path);
-      let same = false;
-      if (record) same = Boolean(again) && again.token === record.token;
-      else if (again === null) {
+      // Is the path still holding exactly what was judged stale?
+      const unchanged = () => {
+        const again = readRecord(path);
+        if (record) return Boolean(again) && again.token === record.token;
+        if (again !== null) return false;
         // Still unreadable: the same file only (a missing path, or a different file at it, is
         // someone else's fresh lock that must stay).
-        try { const now_ = statSync(path); same = now_.ino === unreadable.ino && now_.mtimeMs === unreadable.mtimeMs && now_.size === unreadable.size; } catch { same = false; }
-      }
+        try { const now_ = statSync(path); return now_.ino === unreadable.ino && now_.mtimeMs === unreadable.mtimeMs && now_.size === unreadable.size; } catch { return false; }
+      };
+      const same = unchanged();
       if (beforeUnlink) beforeUnlink();
-      if (same) { try { unlinkSync(path); } catch { /* gone */ } }
-    } finally { try { rmdirSync(mutex); } catch { /* gone */ } }
+      // A holder that stalled past the limit may have been taken over: what it judged is then old
+      // news, and the lock at the path may be a newer contender's. Replace only while the claim is
+      // still its own and the path still holds what was judged, checked right before the unlink.
+      if (same && stillMine() && unchanged()) { try { unlinkSync(path); } catch { /* gone */ } }
+    } finally {
+      // The directory is removed only by its owner.
+      if (stillMine()) { try { unlinkSync(`${mutex}/owner`); } catch { /* gone */ } try { rmdirSync(mutex); } catch { /* gone */ } }
+    }
   }
   return { held: false, holder: readRecord(path), busy: true };
 }

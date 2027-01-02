@@ -1742,3 +1742,52 @@ button[aria-busy="true"] { cursor: progress; }
 .addon-trust input { margin-top: 3px; }
 .addon-trust-note { display: block; color: var(--muted); font-size: 12px; margin-top: 2px; }
 .addon-trust-state { color: var(--muted); font-size: 12px; margin: 6px 0 0; }
+
+/* One-time GitHub star toast (StarToast.tsx). Bottom-right, over the app, not a banner. */
+.star-toast {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 50;
+  max-width: 340px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  font-size: 12px;
+  border-radius: 8px;
+  background: #1f2a44;
+  color: #dbe6ff;
+  border: 1px solid #34456e;
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.35);
+}
+.star-toast-buttons { display: flex; justify-content: flex-end; gap: 8px; }
+.star-toast button {
+  background: transparent;
+  border: 1px solid currentColor;
+  color: inherit;
+  border-radius: 4px;
+  padding: 3px 10px;
+  cursor: pointer;
+}
+.star-toast button.primary { background: #dbe6ff; color: #1f2a44; border-color: #dbe6ff; }
+.star-confetti { position: absolute; right: 24px; bottom: 100%; width: 0; height: 0; pointer-events: none; }
+.star-confetti i {
+  position: absolute;
+  width: 6px;
+  height: 10px;
+  border-radius: 1px;
+  background: hsl(calc(var(--i) * 20), 85%, 60%);
+  opacity: 0;
+  animation: star-confetti-pop 1.4s ease-out forwards;
+  animation-delay: calc(var(--i) * 20ms);
+  --dx: calc((var(--i) - 9) * 9px);
+}
+@keyframes star-confetti-pop {
+  0% { opacity: 1; transform: translate(0, 40px) rotate(0); }
+  60% { opacity: 1; }
+  100% { opacity: 0; transform: translate(var(--dx), -90px) rotate(540deg); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .star-confetti { display: none; }
+}

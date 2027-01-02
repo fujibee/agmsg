@@ -11,10 +11,23 @@ teardown() { teardown_test_env; }
 
 require_age() {
   if [ -n "${AGMSG_AGE_BIN:-}" ]; then
-    [ -x "$AGMSG_AGE_BIN" ] || skip "AGMSG_AGE_BIN is not executable"
+    [ -x "$AGMSG_AGE_BIN" ] || agmsg_age_unavailable "AGMSG_AGE_BIN is not executable"
   elif ! command -v age >/dev/null 2>&1; then
-    skip "standard age CLI is not installed"
+    agmsg_age_unavailable "standard age CLI is not installed"
   fi
+}
+
+# A path given in AGMSG_AGE_BIN that is not executable is the same missing program as no age at
+# all: it fails where age is required and skips elsewhere. `skip` is replaced here so the
+# outcome can be read from the status.
+@test "a missing explicit AGMSG_AGE_BIN fails where age is required and skips elsewhere" {
+  skip() { printf 'SKIPPED'; }
+  AGMSG_AGE_BIN=/nonexistent/age AGMSG_REQUIRE_AGE=1 run require_age
+  [ "$status" -ne 0 ]
+  [ "${output#*SKIPPED}" = "$output" ]
+  AGMSG_AGE_BIN=/nonexistent/age AGMSG_REQUIRE_AGE= run require_age
+  [ "$status" -eq 0 ]
+  [ "$output" = SKIPPED ]
 }
 
 @test "age-v1 shared contract vectors" {
@@ -58,7 +71,7 @@ bulk_store() {
   local prepare server_instance remote_team
   bulk_store 60
   export AGMSG_SYNC_TEST_INVOCATION_LOG="$BATS_TEST_TMPDIR/invocations.log"
-  export AGMSG_SYNC_REAL_CIPHER_HELPER="$SCRIPTS/internal/sync-cipher.mjs"
+  export AGMSG_SYNC_REAL_CIPHER_HELPER="$SCRIPTS/internal/sync-cipher-cli.mjs"
   export AGMSG_SYNC_CIPHER_HELPER="$BATS_TEST_DIRNAME/fixtures/sync-cipher-invocation-probe.mjs"
   local published
   published=$(printf '%s\n' "$prepare" | storage_sync_prepare_push demo \
@@ -82,7 +95,7 @@ bulk_store() {
   # for either.
   local prepare server_instance remote_team
   bulk_store 1
-  export AGMSG_SYNC_CIPHER_HELPER="$SCRIPTS/internal/sync-cipher.mjs"
+  export AGMSG_SYNC_CIPHER_HELPER="$SCRIPTS/internal/sync-cipher-cli.mjs"
   export AGMSG_AGE_BIN="$BATS_TEST_TMPDIR/nonexistent-age"
   # A page that seals nothing is a failure return (13), same as any other
   # unmet precondition below `_sqlite_sync_why` -- expected here, not the
@@ -98,7 +111,7 @@ bulk_store() {
   export AGMSG_STORAGE_PATH="$BATS_TEST_TMPDIR/store"
   export AGMSG_STORAGE_DRIVER=sqlite
   export AGMSG_SYNC_NODE_BIN=node
-  export AGMSG_SYNC_CIPHER_HELPER="$SCRIPTS/internal/sync-cipher.mjs"
+  export AGMSG_SYNC_CIPHER_HELPER="$SCRIPTS/internal/sync-cipher-cli.mjs"
   # shellcheck disable=SC1091
   source "$SCRIPTS/lib/storage.sh"
   agmsg_storage_load
@@ -213,7 +226,7 @@ RUN
   export AGMSG_STORAGE_PATH="$BATS_TEST_TMPDIR/store"
   export AGMSG_STORAGE_DRIVER=sqlite
   export AGMSG_SYNC_NODE_BIN=node
-  export AGMSG_SYNC_CIPHER_HELPER="$SCRIPTS/internal/sync-cipher.mjs"
+  export AGMSG_SYNC_CIPHER_HELPER="$SCRIPTS/internal/sync-cipher-cli.mjs"
   # shellcheck disable=SC1091
   source "$SCRIPTS/lib/storage.sh"
   agmsg_storage_load
@@ -242,7 +255,7 @@ RUN
   export AGMSG_STORAGE_PATH="$BATS_TEST_TMPDIR/store"
   export AGMSG_STORAGE_DRIVER=sqlite
   export AGMSG_SYNC_NODE_BIN=node
-  export AGMSG_SYNC_CIPHER_HELPER="$SCRIPTS/internal/sync-cipher.mjs"
+  export AGMSG_SYNC_CIPHER_HELPER="$SCRIPTS/internal/sync-cipher-cli.mjs"
   # shellcheck disable=SC1091
   source "$SCRIPTS/lib/storage.sh"
   agmsg_storage_load

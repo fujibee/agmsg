@@ -17,14 +17,28 @@
 //
 // NAMED STATES. A state that is not a failure has its own retry rule, and the
 // supervisor does not treat it as a crash:
-//   held_elsewhere           another engine for this team holds its lifetime lock
-//   refused                  an answer the server gave and the engine is waiting on;
-//                            shown with the server's own words. The engine keeps
-//                            running (it asks at its longest interval itself), so
-//                            this only changes what is reported, and the stalled-
-//                            progress kill is not applied to it.
+//   awaiting_unlock          the team has no sync configuration yet: the engine
+//                            ends with exit status 12; started again when the
+//                            team config changes, else asked again every
+//                            UNLOCK_RETRY_MS
+//   fenced_awaiting_bundle   another machine rotated the key and this one waits for it
+//   removed                  the server removed this device: a 401 or 410 from agmsg cloud,
+//                            or a signed-in-again-elsewhere answer from any server. The
+//                            engine is ended and NOT started again (decision 2026-11-30:
+//                            a device the server removed stops for good); status says
+//                            so, with the command that connects it again. A 401 or 410
+//                            from a self-hosted server is `refused` instead: the engine
+//                            keeps running and status names the answer
+//   over_limit               the server answered with a limit (402/413), or rate limited this
+//                            machine (429: the engine waits the server's Retry-After and
+//                            asks again on its own; the reason carries the time)
+//   refused                  any other answer the server gave and the engine is
+//                            waiting on; shown with the server's own words
+// In the other three the engine keeps running (it asks at its longest interval
+// itself), so they only change what is reported, and the stalled-progress kill is
+// not applied to them.
 //
-// Nothing stops for good. A failing child is restarted with a backoff capped
+// Nothing else stops for good. A failing child is restarted with a backoff capped
 // at BACKOFF_CAP_MS, and the state file and agmsgd.log keep saying so.
 //
 // Only process lifecycle and the engine's existing files are used: spawn, exit
@@ -34,7 +48,7 @@
 // No secret is on the child's command line, and nothing here reads or logs a
 // capability URL: only team names, states, pids and timestamps are written.
 
-import { spawn as nodeSpawn } from "node:child_process";
+import { execFileSync, spawn as nodeSpawn } from "node:child_process";
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { hostname } from "node:os";
@@ -42,6 +56,9 @@ import { join } from "node:path";
 import { logLine } from "./log.mjs";
 import { defaultCmdline, defaultProcessFacts, EXIT_SYNC_HELD, isEngineCommand, readEngineLock, releaseEngineLock, splitCommandLine } from "../internal/engine-lock.mjs";
 
+// Same value as EXIT_SYNC_CONFIG_MISSING in internal/remote-sync.mjs (the engine is
+// not imported here: it is a program, not a module of the daemon).
+export const EXIT_SYNC_CONFIG_MISSING = 12;
 export const BACKOFF_BASE_MS = 5_000;
 export const BACKOFF_CAP_MS = 5 * 60_000;
 export const HEALTHY_RESET_MS = 60_000;
@@ -49,7 +66,39 @@ export const STALL_MS = 15 * 60_000;
 export const KILL_GRACE_MS = 5_000;
 export const HELD_RETRY_MS = 30_000;
 export const LOCK_RETRY_MS = 5_000;
+export const UNLOCK_RETRY_MS = 5 * 60_000;
 export const SAY_AGAIN_MS = 30 * 60_000;
+// After the last open wait for a fetch-mode team ends, its engine runs this much longer, so a wait
+// that opens right after reuses the running child instead of starting a second one.
+export const DEMAND_GRACE_MS = 30_000;
+export const WAIT_ENGINE_INTERVAL_S = 15;
+// A team that syncs on demand gets one round trip per tick, and one when agmsgd
+// starts. Not the 5 s poll: a round trip is a whole `once` child (no idle skip,
+// about fifty processes when it prepares a push), where the resident engine
+// skips an idle cycle. A message waiting for the next tick is a message that
+// send and inbox would have fetched themselves anyway.
+export const FETCH_TICK_MS = 60_000;
+// The operator's own interval: `config.sh set sync.fetch_interval_seconds <seconds>`
+// (10 to 3600), read again at every tick so a change needs no restart. Anything
+// else is the default above. `remote.sh status <team>` shows when the last round
+// trip succeeded.
+export function fetchIntervalMs(installRoot) {
+  let text = "";
+  try { text = readFileSync(join(installRoot, "db", "config.yaml"), "utf8"); } catch { return FETCH_TICK_MS; }
+  let inSection = false;
+  for (const line of text.split("\n")) {
+    if (/^[^ #\t]/u.test(line)) inSection = /^sync:\s*(#.*)?$/u.test(line);
+    const match = inSection ? /^ {2}fetch_interval_seconds:\s*([0-9]{1,4})\s*(#.*)?$/u.exec(line.replace(/\r$/u, "")) : null;
+    if (match) {
+      const seconds = Number(match[1]);
+      return seconds >= 10 && seconds <= 3600 ? seconds * 1000 : FETCH_TICK_MS;
+    }
+  }
+  return FETCH_TICK_MS;
+}
+// The round trip ends itself at --bound; this is the supervisor's own backstop.
+export const FETCH_BOUND_S = 120;
+export const FETCH_KILL_MS = 150_000;
 // How long agmsgd, when it starts, leaves a team to the user's own enabled systemd unit before it
 // takes the team itself: long enough for a unit started at login to bring its engine up.
 export const UNIT_WAIT_MS = 60_000;
@@ -80,6 +129,15 @@ export function supervisorStatePath(installRoot, team) {
   return join(connectionRoot(installRoot), "run", "sync-supervisor", `${team}.json`);
 }
 
+// A team whose mode record says `fetch` syncs on demand: no engine child is
+// started for it (`remote.sh sync-mode <team> fetch|engine` writes the record).
+export function syncsOnDemand(installRoot, team) {
+  try {
+    return readFileSync(join(connectionRoot(installRoot), "run", `remote-sync.${team}.mode`), "utf8")
+      .split("\n")[0].trim() === "fetch";
+  } catch { return false; }
+}
+
 // agmsgd is "up and serving" a team when the state file it keeps for that team was written
 // lately by a live supervisor. A stopped, crashed or turned-off agmsgd leaves no such file
 // that stays fresh, so nothing here depends on how it was turned off.
@@ -99,7 +157,7 @@ export function supervisorServesTeam(installRoot, team, now = Date.now()) {
 // The teams that are connected: a team config with a binding that has an endpoint
 // and was not disconnected. The engine validates the binding itself; this only
 // decides which teams to start one for.
-export function listConnectedTeams(installRoot) {
+export function listConnectedTeams(installRoot, mode = "engine") {
   const root = join(connectionRoot(installRoot), "teams");
   let names;
   try { names = readdirSync(root); } catch { return []; }
@@ -110,7 +168,8 @@ export function listConnectedTeams(installRoot) {
       const config = JSON.parse(readFileSync(join(root, name, "config.json"), "utf8"));
       const binding = config?.remote_binding;
       if (binding && typeof binding.endpoint === "string" && binding.endpoint.length > 0 &&
-          binding.disconnected_at === null && typeof binding.connected_at === "string") teams.push(name);
+          binding.disconnected_at === null && typeof binding.connected_at === "string" &&
+          syncsOnDemand(installRoot, name) === (mode === "fetch")) teams.push(name);
     } catch { /* not a team, or not connected */ }
   }
   return teams.sort();
@@ -194,6 +253,12 @@ function readJson(path) {
   try { return JSON.parse(readFileSync(path, "utf8")); } catch { return null; }
 }
 
+// What a way back changes: the team config (connect, pull) or the device record
+// (reapprove adopts the new approval there).
+function rejoinMarks(root, team) {
+  return `${mtimeOf(join(root, "teams", team, "config.json"))}|${mtimeOf(join(root, "run", "device", "device.json"))}`;
+}
+
 function mtimeOf(path) {
   try { return statSync(path).mtimeMs; } catch { return null; }
 }
@@ -229,13 +294,68 @@ export function safeCode(value) {
   return typeof value === "string" && /^[A-Za-z0-9_-]{1,48}$/u.test(value) && !/agsy|secret|token/iu.test(value) ? value : "";
 }
 
-// A refusal the engine is waiting on, named.
-export function classifyRefusal(refusal) {
+// An instant the record may show: an ISO-8601 UTC time as the engine writes it, nothing else.
+export function safeInstant(value) {
+  return typeof value === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/u.test(value) ? value : "";
+}
+
+// Whether a team's server is agmsg cloud: the same rule as _remote_is_agmsg_cloud in remote.sh,
+// by the server's own host names (agmsg.cloud and its subdomains), or because agmsg cloud's CLI on
+// this computer holds a credential for that server. The origin is cut from the endpoint the same
+// way (scheme, then the text up to a path, query or fragment, without userinfo).
+export function isAgmsgCloudEndpoint(endpoint, env = process.env) {
+  if (typeof endpoint !== "string") return false;
+  const scheme = endpoint.split("://")[0];
+  let rest = endpoint.includes("://") ? endpoint.slice(endpoint.indexOf("://") + 3) : endpoint;
+  rest = rest.split(/[/?#]/u)[0];
+  rest = rest.slice(rest.lastIndexOf("@") + 1);
+  const origin = `${scheme}://${rest}`;
+  const host = rest.split(":")[0];
+  if (host === "agmsg.cloud" || host.endsWith(".agmsg.cloud")) return true;
+  const home = env.AGMSG_CLOUD_HOME || (env.HOME ? join(env.HOME, ".agmsg-cloud") : "");
+  if (!home || rest.length === 0) return false;
+  try {
+    const text = readFileSync(join(home, "credentials.json"), "utf8");
+    return text.includes(`"${origin}"`) || text.includes(`"${origin}/`);
+  } catch { return false; }
+}
+
+// A refusal the engine is waiting on, named. `cloud` says whether the team's server is agmsg
+// cloud: only there a 401 or 410 means the device was removed (it stops for good). On a
+// self-hosted server it is a refusal like any other: the engine keeps running and status says
+// what the server answered.
+export function classifyRefusal(refusal, { cloud = true } = {}) {
   if (!refusal) return null;
   const status = safeStatus(refusal.status);
   const code = safeCode(refusal.code);
   const said = `${status ?? ""}${code ? ` ${code}` : ""}`.trim();
+  if (code === "key-import-required") return { state: "fenced_awaiting_bundle", reason: "another machine rotated the team key and this one waits for it" };
+  if (code === "device_replaced") {
+    return { state: "removed", reason: "this machine was signed in again elsewhere or reinstalled; this copy no longer syncs",
+      recovery: "If this copy should be the machine, run remote.sh reapprove <team>" };
+  }
+  if (cloud && (status === 401 || status === 410)) return { state: "removed", reason: `the server answered ${said}: this device is no longer accepted` };
+  if (status === 429) {
+    // The engine keeps running and asks again at the time it recorded; nothing is dropped.
+    const at = safeInstant(refusal.retry_at);
+    return { state: "over_limit", reason: at
+      ? `rate limited by the server, retrying at ${at}`
+      : "rate limited by the server, retrying shortly" };
+  }
+  if (status === 402 || status === 413 || /limit|quota/iu.test(code)) {
+    return { state: "over_limit", reason: `the server answered ${said}` };
+  }
   return { state: "refused", reason: `the server answered ${said || "an answer this client does not name"}` };
+}
+
+// A whole process tree: a process group on POSIX; on Windows, where a negative pid is
+// not a thing, `taskkill /T` (and /F for a kill) takes the tree with it.
+export function defaultSignalGroup(pid, signal, { platform = process.platform, run = execFileSync, kill = process.kill } = {}) {
+  if (platform === "win32") {
+    run("taskkill", ["/PID", String(pid), "/T", ...(signal === "SIGKILL" ? ["/F"] : [])], { stdio: "ignore", timeout: 5000, windowsHide: true });
+    return;
+  }
+  kill(-pid, signal);
 }
 
 // The last line an engine said on its own, for a status that would otherwise only read "the engine
@@ -262,11 +382,15 @@ export function createSyncSupervisor({
   platform = process.platform,
   log = message => logLine(installRoot, message),
   listTeams = () => listConnectedTeams(installRoot),
+  listFetchTeams = () => listConnectedTeams(installRoot, "fetch"),
+  // Signals a whole process group: a fetch child runs `remote.sh fetch`, `once`, and the
+  // storage and roster drivers under it, and all of them have to hear a stop.
+  signalGroup = defaultSignalGroup,
   readMode = () => readSyncMode(installRoot),
   env = process.env,
   limits = {},
 } = {}) {
-  const L = { FACTS_RETRY_MS: 30_000, LOCK_RETRY_MS, BACKOFF_BASE_MS, BACKOFF_CAP_MS, HEALTHY_RESET_MS, STALL_MS, KILL_GRACE_MS, HELD_RETRY_MS, SAY_AGAIN_MS, UNIT_WAIT_MS, UNIT_POLL_MS, ...limits };
+  const L = { FACTS_RETRY_MS: 30_000, DEMAND_GRACE_MS, FETCH_KILL_MS, LOCK_RETRY_MS, BACKOFF_BASE_MS, BACKOFF_CAP_MS, HEALTHY_RESET_MS, STALL_MS, KILL_GRACE_MS, HELD_RETRY_MS, UNLOCK_RETRY_MS, SAY_AGAIN_MS, UNIT_WAIT_MS, UNIT_POLL_MS, ...limits };
   const root = connectionRoot(installRoot);
   const runDir = join(root, "run");
   const scriptsDir = join(installRoot, "scripts");
@@ -278,12 +402,15 @@ export function createSyncSupervisor({
   const iso = ms => new Date(ms).toISOString();
   const pidfileOf = team => join(runDir, `remote-sync.${team}.pid`);
   const logfileOf = team => join(runDir, `remote-sync.${team}.log`);
+  // Whether the team's server is agmsg cloud, read from its config when a refusal is named (a
+  // refusal is rare; this is one file read then, never per tick).
+  const cloudTeam = team => isAgmsgCloudEndpoint(readJson(join(root, "teams", team, "config.json"))?.remote_binding?.endpoint, env);
 
   function record(team) {
     let entry = teams.get(team);
     if (!entry) {
       entry = { team, state: "starting", reason: "", child: null, pid: null, startedAt: null, restarts: 0, failures: 0,
-        nextRetryAt: 0, lastProgressAt: null, lastWritten: 0, lastSaid: 0, lastSaidState: "", killAt: null, stopRequested: false };
+        nextRetryAt: 0, lastProgressAt: null, lastWritten: 0, lastSaid: 0, lastSaidState: "", killAt: null, configMtime: null, stopRequested: false, removed: null };
       // A restart request an earlier agmsgd already served is not new to this one: without
       // this, every daemon start would see the request file's time as unseen and reset the
       // team's failure count (skipping the backoff once).
@@ -344,9 +471,9 @@ export function createSyncSupervisor({
   // could not end it for certain. This gives the engine what remote-sync.sh gives it before its
   // exec (the node it runs on, the storage, trust, driver and cipher paths, the CA bridge); macOS
   // and Linux keep starting it through remote-sync.sh, whose exec replaces the bash.
-  function engineCommand(team, childEnvironment) {
+  function engineCommand(team, childEnvironment, extraArgs = []) {
     const script = join(scriptsDir, "internal", "remote-sync.mjs");
-    if (platform !== "win32") return { command: "bash", args: [join(scriptsDir, "remote-sync.sh"), "run", "--team", team], env: childEnvironment };
+    if (platform !== "win32") return { command: "bash", args: [join(scriptsDir, "remote-sync.sh"), "run", "--team", team, ...extraArgs], env: childEnvironment };
     const nodeBin = env.AGMSG_NODE || env.AGMSG_CODEX_NODE || process.execPath;
     const out = { ...childEnvironment };
     out.SKILL_DIR = installRoot;
@@ -354,18 +481,26 @@ export function createSyncSupervisor({
     out.AGMSG_SYNC_TRUST_DIR = env.AGMSG_SYNC_TRUST_DIR || join(env.AGMSG_SYNC_CONNECTION_DIR || installRoot, "run", "remote-trust");
     out.AGMSG_SYNC_DRIVER = join(scriptsDir, "internal", "storage-sync-driver.sh");
     out.AGMSG_SYNC_NODE_BIN = nodeBin;
-    out.AGMSG_SYNC_CIPHER_HELPER = join(scriptsDir, "internal", "sync-cipher.mjs");
+    out.AGMSG_SYNC_CIPHER_HELPER = join(scriptsDir, "internal", "sync-cipher-cli.mjs");
     if (out.NODE_EXTRA_CA_CERTS === undefined && out.CURL_CA_BUNDLE) out.NODE_EXTRA_CA_CERTS = out.CURL_CA_BUNDLE;
-    return { command: nodeBin, args: [script, "run", "--team", team], env: out };
+    return { command: nodeBin, args: [script, "run", "--team", team, ...extraArgs], env: out };
   }
 
-  function childEnv(team) {
+  function childEnv(team, engineId = null) {
     const out = {};
     for (const [key, value] of Object.entries(env)) if (!SECRET_ENV.test(key) && value !== undefined) out[key] = value;
     const ca = recordedCa(team);
     if (out.CURL_CA_BUNDLE === undefined && ca.curl) out.CURL_CA_BUNDLE = ca.curl;
     if (out.NODE_EXTRA_CA_CERTS === undefined && ca.node) out.NODE_EXTRA_CA_CERTS = ca.node;
     out.AGMSG_SYNC_SUPERVISED = "agmsgd";
+    // Names this one engine process in the stamp it writes, so a round can be told from one written
+    // by anything else that shares the stamp file (a direct once or fetch run, an earlier engine).
+    delete out.AGMSG_SYNC_ENGINE_ID;
+    if (engineId !== null) out.AGMSG_SYNC_ENGINE_ID = engineId;
+    // An engine run only because a wait is open on an on-demand team keeps the read-state round to
+    // once a minute while idle: the freshness of the fetch tick it replaces, without a driver
+    // process every few seconds. An engine-mode team's engine is not asked to.
+    if (syncsOnDemand(installRoot, team)) out.AGMSG_SYNC_READ_STATE_IDLE_MS = "1"; // a flag; the one-minute bound is the idle safety net
     // Named in the engine's lifetime lock, so a later agmsgd can tell its own previous child.
     out.AGMSG_SYNC_SUPERVISED_BY = `${process.pid}:${startedAtMs}`;
     return out;
@@ -511,7 +646,7 @@ export function createSyncSupervisor({
     // The wait for the lock can be long: whatever was true when this start began
     // (running, agmsgd mode, the team connected) is asked again now, and once the
     // daemon is stopping nothing is ever started.
-    if (stopping || readMode() !== "agmsgd" || !listTeams().includes(team)) return;
+    if (stopping || readMode() !== "agmsgd" || !engineWanted(team)) return;
     // An engine the previous agmsgd started and left behind (it was killed, or crashed, with
     // its child running) is that agmsgd's to end, so it is ended here: only when the lifetime
     // lock names a supervisor that is gone, and never an engine that does not name one.
@@ -527,7 +662,7 @@ export function createSyncSupervisor({
     const holder = heldElsewhere(team, entry) ?? unitEngine(team);
     if (holder !== null) {
       entry.nextRetryAt = now() + L.HELD_RETRY_MS;
-      setState(entry, "held_elsewhere", `an engine for this team (pid ${holder}) was started outside agmsgd; it is left running and agmsgd starts no second one`);
+      setState(entry, "held_elsewhere", `an engine for this team (pid ${holder}) was started outside agmsgd`);
       return;
     }
     // The user's own enabled unit runs this team: right after agmsgd starts (at login both start
@@ -554,7 +689,12 @@ export function createSyncSupervisor({
     }
     let child;
     try {
-      const start = engineCommand(team, childEnv(team));
+      // An engine run only for a wait on an on-demand team cycles every WAIT_ENGINE_INTERVAL_S: the
+      // wait itself looks every 15 s, and a faster idle cycle costs a driver process each time.
+      const engineId = randomBytes(8).toString("hex");
+      entry.engineId = engineId;
+      const extraArgs = syncsOnDemand(installRoot, team) ? ["--interval", String(WAIT_ENGINE_INTERVAL_S)] : [];
+      const start = engineCommand(team, childEnv(team, engineId), extraArgs);
       child = spawnProcess(start.command, start.args, { env: start.env, stdio: ["ignore", fd, fd], windowsHide: true });
     } catch (error) {
       try { closeSync(fd); } catch { /* ignore */ }
@@ -612,6 +752,7 @@ export function createSyncSupervisor({
     entry.child = null;
     const pid = entry.pid; entry.pid = null;
     if (pid !== null && ownedPidfileHolder(entry.team) === pid) { try { unlinkSync(pidfileOf(entry.team)); } catch { /* gone */ } }
+    if (entry.removed) { persist(entry, true); return; }
     if (entry.restartAfterExit && !stopping) { entry.restartAfterExit = false; entry.stopRequested = false; entry.failures = 0; entry.nextRetryAt = 0; setState(entry, "starting", "restart requested"); return; }
     if (entry.stopRequested || stopping) { setState(entry, "stopped", "stopped by agmsgd"); return; }
     const ranMs = now() - (entry.startedAt ?? now());
@@ -620,6 +761,12 @@ export function createSyncSupervisor({
     if (code === EXIT_SYNC_HELD) {
       entry.nextRetryAt = now() + L.HELD_RETRY_MS;
       setState(entry, "held_elsewhere", "another engine for this team holds its lifetime lock; this one ended instead of writing alongside it");
+      return;
+    }
+    if (code === EXIT_SYNC_CONFIG_MISSING) {
+      entry.configMtime = mtimeOf(join(root, "teams", entry.team, "config.json"));
+      entry.nextRetryAt = now() + L.UNLOCK_RETRY_MS;
+      setState(entry, "awaiting_unlock", "the team has no sync configuration yet; run remote.sh unlock for it");
       return;
     }
     entry.failures += 1;
@@ -774,6 +921,62 @@ export function createSyncSupervisor({
     }
   }
 
+  // ---- a wait on a server-bound fetch-mode team: the engine runs for as long as a wait is open ----
+  // While a wait is open for such a team the team's resident engine runs INSTEAD of the per-tick
+  // fetch child (never both: the engine starts only after a running fetch child has ended, and a
+  // fetch child starts only after the engine child has ended). When the last wait ends the engine
+  // keeps running for DEMAND_GRACE_MS, then it is stopped and the plain fetch ticks resume.
+  const demand = new Map(); // team -> { count, graceUntil }
+
+  function holdEngine(team) {
+    let d = demand.get(team);
+    if (!d) { d = { count: 0, graceUntil: null }; demand.set(team, d); }
+    d.count += 1; d.graceUntil = null;
+    let released = false;
+    return function release() {
+      if (released) return;
+      released = true;
+      d.count -= 1;
+      if (d.count <= 0) { d.count = 0; d.graceUntil = now() + L.DEMAND_GRACE_MS; }
+    };
+  }
+
+  function demanded() {
+    const out = new Set();
+    for (const [team, d] of demand) {
+      if (d.count > 0 || (d.graceUntil !== null && now() < d.graceUntil)) out.add(team);
+      else demand.delete(team);
+    }
+    return out;
+  }
+
+  // Engine teams to tick: the ones whose mode is engine, plus fetch-mode teams a wait is holding.
+  function engineWanted(team) {
+    return listTeams().includes(team) || (demanded().has(team) && listFetchTeams().includes(team));
+  }
+
+  // Did a pull round that BEGAN at or after sinceMs complete successfully on THIS engine process?
+  // The evidence is the stamp the engine already writes after each completed cycle (last_success_at,
+  // and last_duration_ms, so the cycle's start is the difference). A running engine, a heartbeat, an
+  // empty store, a stamp from an earlier engine process or a round that began before the question do
+  // not count. Nothing is started to answer this: one small file read.
+  function roundSince(team, sinceMs) {
+    const entry = teams.get(team);
+    if (!entry || !entry.child || entry.state !== "running") return { ok: false, reason: "the sync engine is not running" };
+    const stamp = readJson(join(runDir, `remote-sync.${team}.cycles.json`));
+    const completed = Date.parse(stamp?.last_success_at ?? "");
+    const duration = stamp?.last_duration_ms;
+    if (!Number.isFinite(completed) || !Number.isFinite(duration)) return { ok: false, reason: "no completed sync round on record yet" };
+    // The stamp file is shared with every other writer (a direct once or fetch run, an earlier
+    // engine): only a round this engine process wrote itself counts.
+    if (!entry.engineId || stamp?.engine_id !== entry.engineId) return { ok: false, reason: "the last completed round was not written by this engine process" };
+    if (completed < (entry.startedAt ?? 0)) return { ok: false, reason: "the last completed round is from an earlier engine process" };
+    // When this engine's last round began: what a cached answer can honestly say it was checked as of.
+    const began = iso(completed - duration);
+    if (completed - duration < sinceMs) return { ok: false, reason: "the last completed round began before the question", last_began_at: began };
+    return { ok: true, completed_at: iso(completed), began_at: began };
+  }
+
   async function tick(team) {
     const entry = record(team);
     const t = now();
@@ -806,7 +1009,15 @@ export function createSyncSupervisor({
       // Only an answer given to THIS engine counts: a record left by an earlier run
       // (a 401 from before a reconnect) is not about this connection.
       const mine = facts.refusal && Date.parse(facts.refusal.at) >= (entry.startedAt ?? 0) ? facts.refusal : null;
-      const named = classifyRefusal(mine);
+      const named = mine ? classifyRefusal(mine, { cloud: cloudTeam(team) }) : null;
+      if (named?.state === "removed") {
+        // Decision (2026-11-30): a device the server removed stops for good. The
+        // engine is ended and no timer starts it again; reconnecting clears this.
+        entry.removed = { marks: rejoinMarks(root, team) };
+        setState(entry, "removed", `removed by the server: ${named.reason}. ${(named.recovery ?? `Run remote.sh connect or pull to connect this machine again`).replace("<team>", team)}`);
+        terminate(entry);
+        return;
+      }
       if (named) { setState(entry, named.state, named.reason); return; }
       if (entry.state !== "running") setState(entry, "running", "");
       const progress = Math.max(entry.startedAt ?? 0, facts.lastSuccess ? Date.parse(facts.lastSuccess) || 0 : 0);
@@ -819,37 +1030,214 @@ export function createSyncSupervisor({
       persist(entry);
       return;
     }
+    if (entry.removed) {
+      // A reconnect (it rewrites the team config) or a new approval of this
+      // device (reapprove rewrites run/device/device.json) puts this team back.
+      if (rejoinMarks(root, team) === entry.removed.marks) { persist(entry); return; }
+      entry.removed = null; entry.failures = 0;
+    }
     if (entry.state === "stopped" && entry.stopRequested) entry.stopRequested = false;
-    if (t < entry.nextRetryAt) { persist(entry); return; }
+    if (t < entry.nextRetryAt) {
+      if (entry.state === "awaiting_unlock") {
+        const m = mtimeOf(join(root, "teams", team, "config.json"));
+        if (m === entry.configMtime) { persist(entry); return; }
+      } else { persist(entry); return; }
+    }
     await start(entry);
   }
 
   async function pollOnce() {
     if (stopping) return;
     escalate();
+    serviceFetchKills();
     const mode = readMode();
     if (mode !== "agmsgd") {
       for (const entry of teams.values()) {
         if (entry.child) terminate(entry);
         else if (entry.state !== "standalone") { entry.state = "standalone"; persist(entry, true); }
       }
+      for (const entry of fetches.values()) {
+        if (entry.child) terminateFetch(entry);
+        else if (entry.state !== "standalone") { entry.state = "standalone"; persist(entry, true); }
+      }
       return;
     }
-    const wanted = new Set(listTeams());
+    const held = demanded();
+    const fetchTeams = listFetchTeams();
+    const wanted = new Set([...listTeams(), ...fetchTeams.filter(team => held.has(team))]);
     for (const [team, entry] of teams) {
       if (!wanted.has(team) && entry.child) terminate(entry);
     }
     for (const team of wanted) {
+      // A fetch round trip that is still running ends first: never the engine and a fetch child at once.
+      if (held.has(team) && fetches.get(team)?.child) { terminateFetch(fetches.get(team)); continue; }
       try { await tick(team); }
+      catch (error) { log(`sync: ${team}: supervisor error: ${error.message}`); }
+    }
+    const fetchWanted = new Set(fetchTeams.filter(team => !wanted.has(team)));
+    for (const [team, entry] of fetches) {
+      if (!fetchWanted.has(team) && entry.child) terminateFetch(entry);
+    }
+    for (const team of fetchWanted) {
+      // The engine child of a team that just left demand ends first, then the fetch ticks resume.
+      if (teams.get(team)?.child) continue;
+      try { await fetchTick(team); }
       catch (error) { log(`sync: ${team}: supervisor error: ${error.message}`); }
     }
   }
 
+  // ---- teams that sync on demand: one `remote.sh fetch` child per tick --------
+  const fetches = new Map();
+
+  function fetchRecord(team) {
+    let entry = fetches.get(team);
+    if (!entry) {
+      entry = { team, state: "waiting", reason: "", child: null, pid: null, startedAt: null, restarts: 0, failures: 0,
+        nextRetryAt: 0, lastProgressAt: null, lastWritten: 0, lastSaid: 0, lastSaidState: "", lastStartAt: null,
+        killAt: null, configMtime: null, removed: null };
+      fetches.set(team, entry);
+    }
+    return entry;
+  }
+
+  function onFetchExit(entry, child, code, signal) {
+    if (entry.child !== child) return;
+    entry.child = null; entry.pid = null; entry.killAt = null; entry.killed = false;
+    if (entry.terminating || stopping) {
+      entry.terminating = false;
+      if (!stopping) setState(entry, "stopped", "stopped by agmsgd");
+      return;
+    }
+    // 0: done. 3: done, something is still queued for the next round trip. 13:
+    // done, but a roster/read-position gap owed since unlock on an own-key team
+    // is still not confirmed closed (scripts/remote.sh cmd_fetch) -- the round
+    // trip itself delivered whatever is new, so this advances progress exactly
+    // like 0/3, not a failure; only the "nothing queued" claim it would make at
+    // 0 is replaced by naming what is still owed. 75: a send or inbox is
+    // fetching right now. None of these is a failure.
+    if (code === 0 || code === 3 || code === 4 || code === 13 || code === 75) {
+      entry.failures = 0;
+      if (code !== 75) entry.lastProgressAt = iso(now());
+      entry.state = "waiting";
+      entry.reason = code === 3 ? "something is still queued for the next round trip"
+        : code === 4 ? "still reading older messages of the team (a long backlog, read a page at a time)"
+        : code === 13 ? "the roster and read position from before unlock are still owed"
+        : "";
+      persist(entry, true);
+      return;
+    }
+    if (code === EXIT_SYNC_CONFIG_MISSING) {
+      entry.configMtime = mtimeOf(join(root, "teams", entry.team, "config.json"));
+      setState(entry, "awaiting_unlock", "the team has no sync configuration yet; run remote.sh unlock for it");
+      return;
+    }
+    const facts = engineFacts(runDir, entry.team);
+    const named = facts.refusal ? classifyRefusal(facts.refusal, { cloud: cloudTeam(entry.team) }) : null;
+    if (named?.state === "removed") {
+      entry.removed = { marks: rejoinMarks(root, entry.team) };
+      setState(entry, "removed", `removed by the server: ${named.reason}. ${(named.recovery ?? `Run remote.sh connect or pull to connect this machine again`).replace("<team>", entry.team)}`);
+      return;
+    }
+    if (named) { entry.failures += 1; setState(entry, named.state, `${named.reason}; tried again at the next tick`); return; }
+    // Class A: the next tick tries again, and the failure is in the state meanwhile.
+    entry.failures += 1;
+    setState(entry, "backoff", `the round trip failed (${signal ? `signal ${signal}` : `exit ${code}`}); tried again at the next tick`);
+  }
+
+  // The signal goes to the child's process group (the child is started as a group
+  // leader), so `once` and the drivers it runs hear it too; a child that cannot be
+  // signalled as a group is signalled alone.
+  function signalFetch(entry, signal) {
+    const child = entry.child;
+    if (!child) return;
+    try {
+      if (Number.isInteger(child.pid) && child.pid > 1) signalGroup(child.pid, signal);
+      else child.kill(signal);
+    } catch {
+      try { child.kill(signal); } catch { /* gone */ }
+    }
+  }
+
+  // Asks the round trip to end, once; the kill deadline is set by the first request.
+  function terminateFetch(entry) {
+    if (!entry.child) return;
+    entry.terminating = true;
+    if (entry.killAt === null) { signalFetch(entry, "SIGTERM"); entry.killAt = now() + L.KILL_GRACE_MS; }
+  }
+
+  // Ends, with SIGKILL, every fetch child that was asked to stop and did not. Run on
+  // every poll in every mode, so a stop is never answered with TERM alone.
+  function serviceFetchKills() {
+    const t = now();
+    for (const entry of fetches.values()) {
+      if (entry.child && entry.killAt !== null && t >= entry.killAt && !entry.killed) {
+        entry.killed = true;
+        signalFetch(entry, "SIGKILL");
+      }
+    }
+  }
+
+  async function fetchTick(team) {
+    const entry = fetchRecord(team);
+    const t = now();
+    if (entry.child) {
+      // Never a second round trip for a team while one runs. One that outlives its
+      // own bound is ended.
+      if (entry.killAt === null && entry.startedAt !== null && t - entry.startedAt >= L.FETCH_KILL_MS) terminateFetch(entry);
+      return;
+    }
+    if (entry.removed) {
+      if (rejoinMarks(root, team) === entry.removed.marks) { persist(entry); return; }
+      entry.removed = null; entry.failures = 0;
+    }
+    let pendingSeen = null;
+    if (entry.state === "awaiting_unlock") {
+      // A key install records a restart request (as it does for an engine team); a newer one than
+      // the last seen ends the wait now instead of at the next timer.
+      const requestedAt = mtimeOf(supervisorRestartPath(installRoot, team));
+      // Taken as seen only once the retry can run (after the tick throttle below), so a request that
+      // arrives inside the throttle is kept for the next poll.
+      const requested = requestedAt !== null && entry.restartSeen !== requestedAt;
+      if (requested) pendingSeen = requestedAt;
+      if (!requested && mtimeOf(join(root, "teams", team, "config.json")) === entry.configMtime && t - (entry.lastStartAt ?? 0) < L.UNLOCK_RETRY_MS) { persist(entry); return; }
+    }
+    if (entry.lastStartAt !== null && t - entry.lastStartAt < (limits.FETCH_TICK_MS ?? fetchIntervalMs(installRoot))) { persist(entry); return; }
+    if (pendingSeen !== null) entry.restartSeen = pendingSeen;
+    let fd;
+    try {
+      mkdirSync(runDir, { recursive: true, mode: 0o700 });
+      fd = openSync(logfileOf(team), "a", 0o600);
+    } catch (error) {
+      entry.lastStartAt = t; entry.failures += 1;
+      setState(entry, "backoff", `could not prepare its log (${error.code ?? error.message}); tried again at the next tick`);
+      return;
+    }
+    let child;
+    try {
+      child = spawnProcess("bash", [join(scriptsDir, "remote.sh"), "fetch", team, "--bound", String(FETCH_BOUND_S)], {
+        env: childEnv(team), stdio: ["ignore", fd, fd], windowsHide: true, detached: true,
+      });
+    } catch (error) {
+      try { closeSync(fd); } catch { /* ignore */ }
+      entry.lastStartAt = t; entry.failures += 1;
+      setState(entry, "backoff", `could not start a round trip (${error.code ?? error.message}); tried again at the next tick`);
+      return;
+    }
+    try { closeSync(fd); } catch { /* the child holds its own copy */ }
+    entry.lastStartAt = t; entry.child = child; entry.pid = Number.isInteger(child.pid) ? child.pid : null;
+    entry.startedAt = t; entry.killAt = null; entry.killed = false; entry.terminating = false; entry.restarts += 1;
+    child.on?.("exit", (code, signal) => onFetchExit(entry, child, code, signal));
+    child.on?.("error", error => onFetchExit(entry, child, null, `error:${error.code ?? "spawn"}`));
+    entry.state = "fetching"; entry.reason = "";
+    persist(entry, true);
+  }
+
   async function stop() {
+    for (const entry of fetches.values()) terminateFetch(entry);
     stopping = true;
     for (const entry of teams.values()) terminate(entry);
     const deadline = now() + L.KILL_GRACE_MS;
-    while ([...teams.values()].some(entry => { settleBeside(entry); return entry.child; }) && now() < deadline) await new Promise(resolve => setTimeout(resolve, 50));
+    while ([...teams.values(), ...fetches.values()].some(entry => { settleBeside(entry); return entry.child; }) && now() < deadline) await new Promise(resolve => setTimeout(resolve, 50));
     for (const entry of teams.values()) {
       if (entry.child) { try { entry.child.kill("SIGKILL"); } catch { /* gone */ } }
       if (entry.beside) signalBeside(entry, "SIGKILL");
@@ -861,6 +1249,10 @@ export function createSyncSupervisor({
         setState(entry, "stopping", `agmsgd stopped, but the engine (pid ${pid}) it started may still run and could not be ended; nothing manages it until agmsgd starts again, which ends it. To end it now: ${platform === "win32" ? `taskkill /PID ${pid} /F` : `kill ${pid}`}`);
       } else if (entry.state !== "stopped") setState(entry, "stopped", "agmsgd stopped");
     }
+    for (const entry of fetches.values()) {
+      if (entry.child) signalFetch(entry, "SIGKILL");
+      if (entry.state !== "stopped") setState(entry, "stopped", "agmsgd stopped");
+    }
   }
 
   return {
@@ -868,8 +1260,12 @@ export function createSyncSupervisor({
     pollOnce,
     stop,
     reportTimeout: () => false,
+    // For the agent wait (agmsgd main): hold the engine for a server-bound team while a wait is open,
+    // and ask whether a round that began after the question has completed.
+    holdEngine,
+    roundSince,
     // For tests and status: what is known per team right now.
-    states: () => [...teams.values()].map(entry => ({ team: entry.team, state: entry.state, reason: entry.reason, pid: entry.pid,
+    states: () => [...teams.values(), ...fetches.values()].map(entry => ({ team: entry.team, state: entry.state, reason: entry.reason, pid: entry.pid,
       restarts: entry.restarts, failures: entry.failures, nextRetryAt: entry.nextRetryAt })),
   };
 }

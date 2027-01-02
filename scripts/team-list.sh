@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Usage: team-list.sh [--json] [--scope all|project] [<project_path>]
+# Usage: team-list.sh [--json] [--counts] [--scope all|project] [<project_path>]
 #
 # Read-only, secret-free enumeration of every locally known team (ADR 0007
 # family addition — a public OSS interface, carried on the same review
@@ -68,6 +68,12 @@ set -euo pipefail
 # Same reasoning applies to any future local/portable team identity field.
 #
 # With no --json, prints the equivalent as human-readable text.
+# --counts adds message_count and member_count (integer or null) to each JSON
+# row, or two trailing human columns (- for unknown). Messages are local history
+# in both directions, not roster/read/key records or unimported quarantine.
+# Earlier messages stay here on an ordinary approval-page connect; this count
+# is the history that would go to the server with --with-history.
+# Counts are opt-in; the ordinary list starts no additional process or store read.
 #
 # --scope (default: all) — all: every locally known team (this is the
 #   authority a no-arg cloud `connect` flow must use to decide whether the
@@ -97,7 +103,8 @@ set -euo pipefail
 # warnings and exits 0, since a person reading it isn't fooled the way an
 # automated ambiguity check would be.
 #
-# Never mutates local state, and never prints a secret or an absolute
+# Never changes configs, message data or schemas. Opt-in SQLite counts may
+# update SQLite's own WAL shared-memory reader bookkeeping. Never prints a secret or an absolute
 # filesystem path (the "scope" field is a classification, "project" or
 # "other" — never the literal project path itself).
 
@@ -148,11 +155,13 @@ fi
 MAX_CONFIG_BYTES=$((10 * 1024 * 1024))
 
 json=0
+counts_args=()
 scope="all"
 project_path=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --json) json=1; shift ;;
+    --counts) counts_args=(--counts); shift ;;
     --scope) scope="${2:?--scope requires a value}"; shift 2 ;;
     --scope=*) scope="${1#--scope=}"; shift ;;
     *) project_path="$1"; shift ;;
@@ -210,9 +219,10 @@ if [ "$truncated" -eq 1 ]; then
   python3 "$SCRIPT_DIR/internal/team-list.py" \
     --entries "$work_file" --variants "$variants_file" \
     --scope "$scope" --max-config-bytes "$MAX_CONFIG_BYTES" --format "$format" \
-    --truncated
+    --truncated ${counts_args[@]+"${counts_args[@]}"}
 else
   python3 "$SCRIPT_DIR/internal/team-list.py" \
     --entries "$work_file" --variants "$variants_file" \
-    --scope "$scope" --max-config-bytes "$MAX_CONFIG_BYTES" --format "$format"
+    --scope "$scope" --max-config-bytes "$MAX_CONFIG_BYTES" --format "$format" \
+    ${counts_args[@]+"${counts_args[@]}"}
 fi

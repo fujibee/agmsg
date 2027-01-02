@@ -41,10 +41,16 @@ while [ $# -gt 0 ]; do
 done
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+# On a Duet container, start agmsgd when it is turned on and not running (lib/duet-life.sh).
+# shellcheck source=lib/duet-life.sh
+. "$SCRIPT_DIR/lib/duet-life.sh" && agmsg_duet_life_support "${SCRIPT_DIR%/scripts}"
 
 # Reject team names that would escape teams/ as a path segment (#140).
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/lib/validate.sh"
+# shellcheck disable=SC1091
+source "$SCRIPT_DIR/lib/team-alias.sh"
+agmsg_team_resolve_alias_to_dir "$TEAM"; TEAM="$_AGMSG_TEAM_ALIAS_RESULT"
 agmsg_validate_team_name "$TEAM" || exit 1
 
 CONFIG="$SCRIPT_DIR/../teams/$TEAM/config.json"
@@ -407,7 +413,14 @@ EOF
 if [ "$OUTPUT_MODE" = json ]; then
   printf '[\n'
 else
-  echo "Team: $TEAM"
+  # Text only, never --json: the shown name alongside the real one when
+  # they differ, same rule as send.sh's "Sent to" line.
+  agmsg_team_display_name "$TEAM"; _agmsg_team_shown="$_AGMSG_TEAM_ALIAS_RESULT"
+  if [ "$_agmsg_team_shown" != "$TEAM" ]; then
+    echo "Team: $TEAM (called $_agmsg_team_shown)"
+  else
+    echo "Team: $TEAM"
+  fi
   echo ""
 fi
 

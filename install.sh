@@ -106,6 +106,7 @@ agmsg_load_renderable_skill_types
 #   copilot      -> ~/.copilot/skills/<cmd>/SKILL.md
 #   opencode     -> $OPENCODE_SKILL_DIR/SKILL.md
 #   hermes       -> $HERMES_SKILL_DIR/SKILL.md
+#   muse         -> $MUSE_SKILL_DIR/SKILL.md (~/workspace/custom-skills/<cmd>/ on a Muse VM, or AGMSG_MUSE_SKILLS_DIR)
 #   grok-build   -> $GROK_SKILL_DIR/SKILL.md
 #   antigravity  -> ~/.gemini/config/skills/<cmd>/SKILL.md (install_antigravity_skill)
 #
@@ -123,7 +124,19 @@ agmsg_load_renderable_skill_types
 # Adding a new type's OWN dedicated file at a new site below means adding
 # that type here too, or it will keep silently retyping the shared file the
 # way #1449 describes.
-AGMSG_TYPES_WITH_OWN_SKILL_FILE="claude-code copilot opencode hermes grok-build antigravity"
+# agmsg_muse_skills_root -> sets MUSE_SKILLS_ROOT to the directory Muse loads user
+# skills from, or "" when this is not a Muse VM and nothing names one.
+agmsg_muse_skills_root() {
+  MUSE_SKILLS_ROOT=""
+  if [ -n "${AGMSG_MUSE_SKILLS_DIR:-}" ]; then
+    [ -d "${AGMSG_MUSE_SKILLS_DIR%/}" ] && MUSE_SKILLS_ROOT="${AGMSG_MUSE_SKILLS_DIR%/}"
+  elif [ -d "$INSTALL_HOME/side-chats" ] || [ -d "$INSTALL_HOME/dreams" ]; then
+    MUSE_SKILLS_ROOT="$INSTALL_HOME/workspace/custom-skills"
+  fi
+  return 0
+}
+
+AGMSG_TYPES_WITH_OWN_SKILL_FILE="claude-code copilot opencode hermes muse grok-build antigravity"
 
 # Resolve a provenance version for the source being installed, so an installed
 # copy is uniquely identifiable even between tagged releases (the canonical
@@ -262,6 +275,117 @@ agmsg_install_stop_daemon() {   # <skill_dir>
     echo "  ! agmsgd has not exited after about ${bound}s; the update goes on, and the old one may still be running while the files are replaced." >&2
     echo "    If it is still running afterwards, run: bash $(printf '%q' "$skill/scripts/agmsg") daemon stop, then daemon start" >&2
   fi
+  return 0
+}
+
+# Before anything is installed, on a Claude Duet container (the host answer is
+# claude-code-remote), a fresh install that would be a second machine beside a valid backup is
+# refused (class B), with nothing written: a locator that matches no backup, or no locator
+# while several backups exist. One backup is used by itself; none means a new machine.
+agmsg_install_duet_preflight() {   # <skill_dir>
+  local skill="$1" lib="$SCRIPT_DIR/scripts/lib/duet-backup.sh" base found n loc t list=""
+  [ -z "${AGMSG_DUET_BACKUP_ROOT:-}" ] && [ -f "$lib" ] || return 0
+  # The same host answer as everywhere else (the package's own resolver, reading this
+  # install's record if it has one), not a second look at the environment.
+  case "$(SKILL_DIR="$skill" bash "$SCRIPT_DIR/scripts/terminal-record.sh" identify 2>/dev/null)" in
+    "host: claude-code-remote "*) : ;;
+    *) return 0 ;;
+  esac
+  [ ! -e "$skill/run/device" ] && [ ! -s "$skill/run/duet-locator" ] || return 0
+  if grep -qs . "$skill"/teams/*/config.json 2>/dev/null; then return 0; fi
+  # shellcheck source=/dev/null
+  source "$lib" || return 0
+  base="${AGMSG_DUET_BACKUP_BASE:-/mnt/project-files/.agmsg}/${skill##*/}"
+  if [ -n "$INSTALL_LOCATOR" ]; then
+    if [ "${#INSTALL_LOCATOR}" -ne 16 ] || [ -n "${INSTALL_LOCATOR//[0123456789abcdef]/}" ]; then
+      echo "  ! --locator must be the 16 hex characters the first backup printed. Nothing was installed." >&2
+      return 1
+    fi
+    if ! agmsg_duet_locators "$skill" | grep -q "^$INSTALL_LOCATOR "; then
+      echo "  ! no backup for locator $INSTALL_LOCATOR was found under $base. Nothing was installed (a fresh install here would be a second machine). Check the locator; to start as a new machine, run the line without --locator." >&2
+      return 1
+    fi
+    return 0
+  fi
+  found="$(agmsg_duet_locators "$skill")"
+  n=0; [ -z "$found" ] || n="$(printf '%s\n' "$found" | wc -l | tr -d ' ')"
+  if [ "$n" -gt 1 ]; then
+    while read -r loc t; do
+      list="$list $loc (newest generation: $(agmsg_duet_when "$t"))"
+    done <<<"$found"
+    echo "  ! $n backups of this install exist under $base:$list. None was restored and nothing was installed (a fresh install here would be a second machine). Run the line again with one of them: install --cmd ${skill##*/} --locator <id>" >&2
+    return 1
+  fi
+  return 0
+}
+
+# Updates and restored installs need the same per-turn line refresh.
+agmsg_install_duet_refresh_notice() {   # <skill_dir>
+  echo "  agent: run  bash $1/scripts/host-setup.sh <team> <member>  once, with the team and member from the agmsg line in this project's CLAUDE.md, and do what it prints: it refreshes that line."
+}
+
+# On a Duet container: keep the setup script on the mount in step with this install's
+# version (never moved to an older one; scripts/lib/duet-backup.sh), and on an update ask
+# the agent to refresh its per-turn line, which is what runs that script after a rebuild.
+agmsg_install_duet_setup_script() {   # <skill_dir> <fresh|update>
+  local skill="$1" v path
+  [ -f "$skill/scripts/lib/duet-backup.sh" ] || return 0
+  # shellcheck source=/dev/null
+  source "$skill/scripts/lib/duet-backup.sh" || return 0
+  agmsg_duet_terminal_active "$skill" || return 0
+  v="$(cat "$SCRIPT_DIR/VERSION" 2>/dev/null)"; v="${v#v}"
+  case "$v" in ''|*[!0-9A-Za-z.-]*) return 0 ;; esac
+  path="$(agmsg_duet_setup_path)"
+  if agmsg_duet_write_setup "$skill" "$v"; then
+    echo "  ✓ setup script at $path installs agmsg $(agmsg_duet_setup_version "$path")"
+  else
+    echo "  ! could not write the setup script to $path; after a rebuild this agent cannot bring agmsg back by itself until it is (run: bash $skill/scripts/host-setup.sh <team> <member>)" >&2
+  fi
+  if [ "$2" = update ]; then
+    agmsg_install_duet_refresh_notice "$skill"
+  fi
+}
+
+# On a Claude Duet container /root is wiped on a rebuild, so this install keeps
+# a copy under /mnt/project-files (scripts/lib/duet-backup.sh). A fresh install
+# there, with no teams and no device of its own yet, restores that copy before
+# anything else is set up, so the machine keeps its keys and its slot. A copy
+# that cannot be restored, or that a newer agmsg wrote, is a stated stop: a
+# fresh install beside a valid copy would be a second machine. The stop is
+# kept in AGMSG_INSTALL_RESTORE_STOP and reported once the install is whole.
+agmsg_install_duet_restore() {   # <skill_dir>
+  local skill="$1" root rc out
+  [ -f "$skill/scripts/lib/duet-backup.sh" ] || return 0
+  # shellcheck source=/dev/null
+  source "$skill/scripts/lib/duet-backup.sh" || return 0
+  agmsg_duet_terminal_active "$skill" || return 0
+  # A restore that stopped half way leaves run/duet-restore-incomplete; a rerun retries it.
+  if [ ! -e "$skill/run/duet-restore-incomplete" ]; then
+    [ ! -e "$skill/run/device" ] || return 0
+    if grep -qs . "$skill"/teams/*/config.json 2>/dev/null; then return 0; fi
+  fi
+  # The preflight (before anything was installed) already refused a wrong or missing
+  # locator; here the locator is the one given, or the one backup found.
+  if [ -z "${AGMSG_DUET_BACKUP_ROOT:-}" ] && [ ! -s "$skill/run/duet-locator" ]; then
+    local found loc
+    if [ -n "$INSTALL_LOCATOR" ]; then loc="$INSTALL_LOCATOR"; else
+      found="$(agmsg_duet_locators "$skill")"; loc="${found%% *}"
+    fi
+    [ -n "$loc" ] && { mkdir -p "$skill/run" && printf '%s\n' "$loc" > "$skill/run/duet-locator" || return 0; }
+  fi
+  root="$(agmsg_duet_backup_root "$skill")"
+  [ -d "$root" ] || return 0
+  agmsg_duet_has_generation "$root" || return 0
+  rc=0
+  : > "$skill/run/duet-restore-incomplete" 2>/dev/null
+  out="$(SKILL_DIR="$skill" bash "$skill/scripts/drivers/terminals/claude-code-remote/autobackup.sh" restore "$root" 2>&1)" || rc=$?
+  { [ "$rc" -eq 0 ] || [ "$rc" -eq 11 ]; } && rm -f "$skill/run/duet-restore-incomplete"
+  case "$rc" in
+    0) echo "  ✓ restored this machine from the backup in $root (same device keys, teams and read marks as at the last backup); do not join or connect again"
+       agmsg_install_duet_refresh_notice "$skill" ;;
+    11) AGMSG_INSTALL_RESTORE_STOP="a backup of this agent's agmsg was found at $root, but $(printf '%s' "$out" | tail -n 1). Nothing from it was applied. To start over as a new machine instead, move that folder aside and run the line again." ;;
+    *) AGMSG_INSTALL_RESTORE_STOP="a backup of this agent's agmsg was found at $root but could not be restored: $(printf '%s' "$out" | tail -n 1). It may be partly applied. Do not join or connect on this install. Fix the cause and run the install line again: it retries the restore (an older generation is tried when the newest does not verify). To start over as a new machine instead, move that folder aside and run the line again." ;;
+  esac
   return 0
 }
 
@@ -642,6 +766,12 @@ agmsg_install_hand_over_recover() {   # <skill_dir>
   for team in $teams; do
     case "$seen" in *" $team "*) continue ;; esac
     seen="$seen$team "
+    # Standalone again: the record must not go on saying the hand-over is done or pending.
+    record="$skill/run/sync-handover/$team.json"
+    if [ -f "$record" ] && ! { ( umask 077; sed 's/"state":"[a-z]*"/"state":"reverted"/' "$record" > "$record.$$" ) 2>/dev/null && mv -f "$record.$$" "$record" 2>/dev/null; }; then
+      rm -f "$record.$$" 2>/dev/null
+      echo "    ! $team: the hand-over record $record could not be marked reverted, so it keeps its old state." >&2
+    fi
     if bash "$skill/scripts/remote.sh" sync start "$team" >/dev/null 2>&1; then
       echo "    ~ $team: its sync engine is running (standalone), as before the update" >&2
     else
@@ -649,6 +779,16 @@ agmsg_install_hand_over_recover() {   # <skill_dir>
     fi
   done
   return 0
+}
+
+# Installs the Muse runtime hook; a failure is stated with the recovery line and
+# never stops the install.
+agmsg_install_muse_hook() {   # <skill_dir>
+  local skill_dir="$1"
+  if ! bash "$skill_dir/scripts/muse-hook.sh" install; then
+    echo "  ! the muse hook was not installed, so Muse is not woken by new mail; run:" >&2
+    echo "      bash $skill_dir/scripts/muse-hook.sh install" >&2
+  fi
 }
 
 # The record a failed agmsgd start after an update leaves (decision 11-04, S01/S14), so it is not
@@ -693,7 +833,7 @@ agmsg_install_restart_daemon() {   # <skill_dir>
   # The old agmsgd is gone when its record says none: "ready" (it has not noticed the new
   # files yet; up to 25 s) and "stopping" (it noticed and is ending its engines; up to 30 s
   # more) both mean it still holds the install. Starting while it was "stopping" made the new
-  # one wait out its own timeout against a process that was about to exit.
+  # one wait out its own timeout against a process that was about to exit (Muse, rc.11 walk).
   local stopping_waited=0 intent_now
   while :; do
     state="$(sqlite3 "$db" "SELECT state FROM daemon_owner;" 2>/dev/null || true)"
@@ -1076,7 +1216,50 @@ agmsg_install_restart_guidance() {
 
 # The running agent may still have the pre-update skill in its context.
 agmsg_install_update_reading_hint() {   # <skill_dir> <release version>
-  printf 'agmsg was updated to %s. This session still has the old skill loaded. Re-read "%s/SKILL.md", read the %s section of "%s/CHANGELOG.md", and tell the user what changed and which settings it recommends.\n' "$2" "$1" "$2" "$1"
+  case "$2" in
+    *-*)
+      # A prerelease has no CHANGELOG.md section (cut-release.sh leaves the file alone for one).
+      printf 'agmsg was updated to %s, a prerelease. This session still has the old skill loaded. Re-read "%s/SKILL.md". CHANGELOG.md has no section for a prerelease: its release notes, if any, are on the GitHub release for the tag v%s (https://github.com/fujibee/agmsg/releases/tag/v%s); tell the user what changed from them, or say there are none.\n' "$2" "$1" "$2" "$2" ;;
+    *)
+      printf 'agmsg was updated to %s. This session still has the old skill loaded. Re-read "%s/SKILL.md", read the %s section of "%s/CHANGELOG.md", and tell the user what changed and which settings it recommends.\n' "$2" "$1" "$2" "$1" ;;
+  esac
+}
+
+# One line after an update when a team of this install is still bound by an agmsg 1.9 cloud address
+# (`https://sync.<domain>/t/<secret>`), which the 1.10 service no longer serves: one command moves
+# them all, with at most one approval for this machine. A grep over the team configs, nothing else.
+agmsg_install_reapprove_hint() {   # <skill_dir>
+  local f found=0
+  for f in "$1"/teams/*/config.json; do
+    grep -qsE '"endpoint"[[:space:]]*:[[:space:]]*"https://sync\.([a-z0-9-]+\.)?agmsg\.cloud/t/' "$f" || continue
+    # A disconnected binding is not moved by reapprove --all.
+    grep -qsE '"disconnected_at"[[:space:]]*:[[:space:]]*"' "$f" && continue
+    found=1; break
+  done
+  [ "$found" -eq 1 ] || return 0
+  printf '    Teams synced through agmsg cloud need this machine approved once on the new service; one command moves them all: bash %q reapprove --all\n' "$1/scripts/remote.sh"
+}
+
+# One line asking for a GitHub star, for a person at a terminal only, so no agent takes it as
+# something to do. Not printed when stdout is not a terminal (most agent shell tools, scripts,
+# CI), nor when an agent's own session marker is set: some agent shell tools run commands on a
+# pty, so the terminal check alone does not tell a person from an agent. The markers are the
+# built-in types' detect= names plus CLAUDECODE. A fresh install shows it; an update shows it
+# once per install, remembered in run/star-ask-shown.
+agmsg_install_star_ask() {   # <skill_dir> <fresh|update>
+  [ -t 1 ] || return 0
+  local rec="$1/run/star-ask-shown" line v _agmsg_star_toks
+  [ "$2" != update ] || [ ! -e "$rec" ] || return 0
+  [ -z "${CLAUDECODE:-}" ] || return 0
+  while IFS= read -r line; do
+    read -ra _agmsg_star_toks <<<"${line#*=}"
+    for v in "${_agmsg_star_toks[@]}"; do
+      case "$v" in explicit|*[!A-Za-z0-9_]*) continue ;; esac
+      [ -z "${!v:-}" ] || return 0
+    done
+  done < <(grep -hE '^detect=' "$1"/scripts/drivers/types/*/type.conf 2>/dev/null || true)
+  echo "  Enjoying agmsg? A star on GitHub helps: https://github.com/fujibee/agmsg"
+  { mkdir -p "$1/run" && : > "$rec"; } 2>/dev/null || true
 }
 
 # One line pointing at agmsgd, only while it is off. Never turns it on. Kept in
@@ -1095,6 +1278,8 @@ CMD_NAME=""
 UPDATE_ONLY=false
 RECOVER_ID=""
 INTERACTIVE=true
+INSTALL_LOCATOR=""  # --locator <id>: the backup locator a rebuilt Duet container finds its backup by
+INSTALL_TERMINAL_NAME=""  # --terminal <name>: record this install as running on that host terminal
 AGENT_TYPE=""  # claude-code, codex, gemini, antigravity — passed via --agent-type, or empty for auto/default
 
 # The registry derives this list from eligible manifests with template= keys.
@@ -1190,7 +1375,9 @@ $trash_root/${rel%/*}" ;; esac
     fi
     agmsg_install_op_require || return 1
     if [ "${#rels[@]}" -gt 0 ]; then
-      if ( cd "$dest" && tar cf - -- "${rels[@]}" ) | ( cd "$trash_root" && tar xpf - ); then
+      # o: the backup belongs to whoever runs the update. Restoring the archived owners
+      # fails for every file when root may not change owners (some containers).
+      if ( cd "$dest" && tar cf - -- "${rels[@]}" ) | ( cd "$trash_root" && tar xpof - ); then
         AGMSG_TRASH_COUNT=$((AGMSG_TRASH_COUNT + ${#rels[@]}))
       else
         # tar failed: copy them one by one, as the loop below does
@@ -1664,6 +1851,12 @@ _sync_codex_roots() {
   if [ ! -f "$code_config" ]; then
     return 0
   fi
+  # A config on a read-only file system (a Dot's cloud computer) cannot be changed: say so
+  # in one line instead of a shell error from the write below.
+  if [ ! -w "$(dirname "$code_config")" ]; then
+    echo "  ~ Codex config is read-only here; writable_roots left as they are, so a sandboxed Codex here may not be able to write agmsg's folders ($code_config)"
+    return 0
+  fi
   while IFS= read -r _s; do
     [ -n "$_s" ] && stale+=("$_s")
   done < <(agmsg_codex_stale_writable_paths "$SKILL_DIR")
@@ -1841,6 +2034,8 @@ while [[ $# -gt 0 ]]; do
     --cmd)    CMD_NAME="$2"; INTERACTIVE=false; shift 2 ;;
     --recover) RECOVER_ID="$2"; INTERACTIVE=false; shift 2 ;;
     --agent-type) AGENT_TYPE="$2"; shift 2 ;;
+    --locator) INSTALL_LOCATOR="${2:-}"; shift 2 ;;
+    --terminal) INSTALL_TERMINAL_NAME="${2:-}"; shift 2 ;;
     --update) UPDATE_ONLY=true; shift ;;
     -h|--help)
       echo "Usage: ./install.sh [options]"
@@ -1848,12 +2043,16 @@ while [[ $# -gt 0 ]]; do
       echo "Options:"
       echo "  --cmd <name>      Command & skill folder name (default: agmsg)"
       echo "                    Claude Code: /<cmd>, Codex/Gemini/Antigravity: \$<cmd>"
-      echo "  --agent-type <t>  Agent type: claude-code, codex, gemini, antigravity, opencode, hermes, cursor, grok-build, devin"
+      echo "  --agent-type <t>  Agent type: claude-code, codex, gemini, antigravity, opencode, hermes, muse, cursor, grok-build, devin"
       echo "                    codex, gemini, cursor, devin: selects the template the"
       echo "                    shared SKILL.md is rendered from. Other types leave the"
       echo "                    shared SKILL.md's type unchanged (codex on a fresh install);"
       echo "                    they have their own skill file."
       echo "                    (<t> matches the type arg passed to join.sh / whoami.sh)"
+      echo "  --locator <id>    On a Claude Duet container: the backup locator (16 hex) printed by the first backup;"
+      echo "                    a rebuilt container passes it to restore that backup"
+      echo "  --terminal <name> Record the host terminal this install runs on (a host driver such as dots),"
+      echo "                    for an environment that shows no marker of its own (with --update too)"
       echo "  --update          Update skill scripts only (preserve DB and teams)"
       echo "  --recover <id>    Clear a verified incomplete operation, then continue this install"
       echo ""
@@ -1883,6 +2082,14 @@ if [ ! -t 0 ]; then
 fi
 
 # --- Check dependencies ---
+# A Claude Code remote container is rebuilt without sqlite3 (measured on its Ubuntu image) and
+# runs as root: install it there instead of stopping, and say so.
+if ! command -v sqlite3 &>/dev/null && { [ -n "${CLAUDE_CODE_REMOTE:-}" ] || [ "$INSTALL_TERMINAL_NAME" = claude-code-remote ]; } \
+  && [ "$(id -u)" = 0 ] && command -v apt-get &>/dev/null; then
+  echo "  sqlite3 is missing on this container: installing it with apt-get"
+  { apt-get update -qq && apt-get install -y -qq sqlite3; } >/dev/null 2>&1 \
+    || echo "  ! apt-get could not install sqlite3" >&2
+fi
 if ! command -v sqlite3 &>/dev/null; then
   echo "Error: sqlite3 is required but not found." >&2
   echo "  macOS: included by default" >&2
@@ -1895,6 +2102,24 @@ echo ""
 echo "  agmsg — Agent Messaging"
 echo "  ────────────────────────"
 echo ""
+
+# --- Update with nothing installed ---
+# An update finds nothing to update when the home was wiped (a rebuilt container)
+# or a saved update line runs on a fresh machine: that is a plain install, with
+# the same options and no prompt, instead of a refusal.
+# Only when no install exists at all: a --cmd that names a missing install while another one
+# exists (a typo) still refuses below, naming the installs there are.
+if [ "$UPDATE_ONLY" = true ]; then
+  _agmsg_update_target=""
+  for _agmsg_d in "$AGENTS_DIR"/skills/*/; do
+    [ -f "${_agmsg_d%/}/.agmsg" ] && { _agmsg_update_target=found; break; }
+  done
+  if [ -z "$_agmsg_update_target" ]; then
+    echo "  Nothing installed yet: installing instead of updating."
+    UPDATE_ONLY=false
+    INTERACTIVE=false
+  fi
+fi
 
 # --- Update mode ---
 if [ "$UPDATE_ONLY" = true ]; then
@@ -1918,6 +2143,9 @@ if [ "$UPDATE_ONLY" = true ]; then
     SKILL_DIR="$AGENTS_DIR/skills/$CMD_NAME"
     if [ ! -f "$SKILL_DIR/.agmsg" ]; then
       echo "  ! Not installed: $INSTALL_HOME_SHOWN/.agents/skills/$CMD_NAME. Run ./install.sh --cmd $CMD_NAME first." >&2
+      for _agmsg_d in "$AGENTS_DIR"/skills/*/; do
+        [ -f "${_agmsg_d%/}/.agmsg" ] && echo "    installed here: $(basename "$_agmsg_d") (update it with --cmd $(basename "$_agmsg_d") --update)" >&2
+      done
       exit 1
     fi
   else
@@ -2158,6 +2386,13 @@ for line in sys.stdin:
     mkdir -p "$HERMES_SKILL_DIR" || exit 1
     agmsg_render_skill hermes "$SKILL_NAME" "$HERMES_SKILL_DIR/SKILL.md" || exit 1
   fi
+  # Refresh the Muse skill when it was installed (same reasoning as Copilot above).
+  agmsg_muse_skills_root
+  if [ -n "$MUSE_SKILLS_ROOT" ]; then
+    MUSE_SKILL_DIR="$MUSE_SKILLS_ROOT/$SKILL_NAME"
+    mkdir -p "$MUSE_SKILL_DIR" || exit 1
+    agmsg_render_skill muse "$SKILL_NAME" "$MUSE_SKILL_DIR/SKILL.md" || exit 1
+  fi
   # Refresh / install the Grok Build skill (same reasoning as Copilot above).
   GROK_SKILL_DIR="$INSTALL_HOME/.grok/skills/$SKILL_NAME"
   if [ -d "$INSTALL_HOME/.grok" ]; then
@@ -2326,6 +2561,25 @@ for line in sys.stdin:
   # helper waits for the install lock, so exactly one of the two starts it.
   # #963: a sync engine has no equivalent self-detection, so this update
   # restarts one itself for every team the snapshot above found running.
+  # An install from before the host record existed never wrote it: write it now (a
+  # host terminal only; nothing elsewhere), so what follows reads the same record.
+  # --terminal <name> on an update records that name, as on an install: a host that
+  # shows nothing of itself (a Dot) gets its record without a reinstall. A name that
+  # cannot be recorded is said, never dropped silently.
+  if [ -n "$INSTALL_TERMINAL_NAME" ]; then
+    if bash "$SKILL_DIR/scripts/terminal-record.sh" set "$INSTALL_TERMINAL_NAME" >/dev/null 2>&1; then
+      echo "  ✓ recorded '$INSTALL_TERMINAL_NAME' as this install's terminal"
+    else
+      echo "  ! could not record '$INSTALL_TERMINAL_NAME' as this install's terminal (no host terminal driver of that name); the record is unchanged" >&2
+    fi
+  fi
+  # The one host answer every host-specific step below branches on, shown in one line.
+  echo "  $(bash "$SKILL_DIR/scripts/terminal-record.sh" identify --write 2>/dev/null || echo "host: plain (could not be identified)")"
+  # Refresh the Muse runtime hook on an update too (owner-checked; no-op elsewhere).
+  if [ "$(bash "$SKILL_DIR/scripts/terminal-record.sh" show 2>/dev/null || true)" = "muse" ]; then
+    agmsg_install_muse_hook "$SKILL_DIR"
+  fi
+  agmsg_install_duet_setup_script "$SKILL_DIR" update
   if [ -n "$AGMSG_RESUME_TEAMS" ]; then
     while IFS= read -r _agmsg_team; do
       [ -n "$_agmsg_team" ] || continue
@@ -2346,18 +2600,32 @@ for line in sys.stdin:
   # After the hand-over, which may have started agmsgd: the pointer is for an agmsgd that is off.
   agmsg_install_daemon_hint "$SKILL_DIR"
   echo "  ✓ Update complete"
+  agmsg_install_reapprove_hint "$SKILL_DIR"
+  agmsg_install_star_ask "$SKILL_DIR" update
   echo ""
   agmsg_install_update_reading_hint "$SKILL_DIR" "$(cat "$SCRIPT_DIR/VERSION" 2>/dev/null || printf '%s' "$INSTALLED_VERSION")"
   exit 0
 fi
 
 # --- Interactive mode ---
+# The name only matters next to an install that is already here, so a first
+# install asks nothing and takes the default; the closing lines say how to add
+# a second install under another name.
+AGMSG_INSTALL_NAME_DEFAULTED=false
 if [ "$INTERACTIVE" = true ]; then
-  printf "  Command name [agmsg]: "
-  read -r input
-  CMD_NAME="${input:-agmsg}"
-  echo ""
-
+  _agmsg_any_install=false
+  for _agmsg_d in "$AGENTS_DIR"/skills/*/; do
+    [ -f "${_agmsg_d%/}/.agmsg" ] && { _agmsg_any_install=true; break; }
+  done
+  if [ "$_agmsg_any_install" = true ]; then
+    printf "  Command name [agmsg]: "
+    read -r input
+    CMD_NAME="${input:-agmsg}"
+    echo ""
+  else
+    AGMSG_INSTALL_NAME_DEFAULTED=true
+  fi
+  unset _agmsg_any_install _agmsg_d
 fi
 
 # --- Apply defaults ---
@@ -2367,7 +2635,11 @@ if agmsg_state_name_reserved "$CMD_NAME"; then
   exit 1
 fi
 SKILL_DIR="$AGENTS_DIR/skills/$CMD_NAME"
+# Agents can only be running on the old skill when this name already held one.
+AGMSG_INSTALL_OVER_EXISTING=false
+[ ! -d "$SKILL_DIR/scripts" ] || AGMSG_INSTALL_OVER_EXISTING=true
 INSTALLED_VERSION="$(agmsg_source_version)"
+agmsg_install_duet_preflight "$SKILL_DIR" || exit 1
 mkdir -p "$SKILL_DIR" || exit 1
 agmsg_install_move_state "$SKILL_DIR" ""
 agmsg_install_operation_begin || exit 1
@@ -2520,6 +2792,20 @@ if [ -d "$INSTALL_HOME/.hermes" ]; then
   echo "  + installed /$CMD_NAME skill to $INSTALL_HOME_SHOWN/.hermes/skills/"
 fi
 
+# --- Install Muse skill ---
+# Muse (Meta's personal agent) loads user skills from ~/workspace/custom-skills/<name>/SKILL.md
+# (its /opt/muse/skills/ is system-owned and read-only). It is installed there when this
+# is a Muse VM (~/side-chats or ~/dreams exists, markers only Muse's home has), or into
+# AGMSG_MUSE_SKILLS_DIR when that names an existing directory. Anywhere else nothing is
+# written. Runtime scripts and the shared SQLite store stay in ~/.agents/skills/<name>/.
+agmsg_muse_skills_root
+if [ -n "$MUSE_SKILLS_ROOT" ]; then
+  MUSE_SKILL_DIR="$MUSE_SKILLS_ROOT/$CMD_NAME"
+  mkdir -p "$MUSE_SKILL_DIR" || exit 1
+  agmsg_render_skill muse "$CMD_NAME" "$MUSE_SKILL_DIR/SKILL.md" || exit 1
+  echo "  + installed /$CMD_NAME skill to $MUSE_SKILLS_ROOT/"
+fi
+
 # --- Install Grok Build skill ---
 # Grok Build reads skills from ~/.grok/skills/<name>/SKILL.md (it also accepts
 # the cross-vendor ~/.agents/skills/ fallback, but the shared SKILL.md is
@@ -2547,18 +2833,48 @@ agmsg_install_op_phase_end || exit 1
 # (A legacy inline copy used to run here too, which double-mutated the array and
 # produced invalid TOML on a fresh install; it has been removed.)
 
+# --- Record the terminal this install runs under (best effort) ---
+# The one host answer (terminal-record.sh identify --write), kept in run/install-terminal;
+# delivery reads the record and never re-detects behind it. Install, update and each approval
+# body ask again, and a live signal that differs rewrites the record (and says so). Nothing is
+# recorded when no host signal is found.
+if [ -n "$INSTALL_TERMINAL_NAME" ]; then
+  if ! bash "$SKILL_DIR/scripts/terminal-record.sh" set "$INSTALL_TERMINAL_NAME" >/dev/null 2>&1; then
+    echo "  ! could not record '$INSTALL_TERMINAL_NAME' as this install's terminal (no host terminal driver of that name); the terminal stays detected from the environment" >&2
+  fi
+fi
+# The one host answer every host-specific step below branches on, shown in one line.
+echo "  $(bash "$SKILL_DIR/scripts/terminal-record.sh" identify --write 2>/dev/null || echo "host: plain (could not be identified)")"
+
+# On a Muse VM the runtime's own hook is what wakes the agent when mail waits.
+# A hook someone else wrote is left alone (muse-hook.sh says so). The install
+# goes on if the hook cannot be written, and says what to run.
+if [ "$(bash "$SKILL_DIR/scripts/terminal-record.sh" show 2>/dev/null || true)" = "muse" ]; then
+  agmsg_install_muse_hook "$SKILL_DIR"
+fi
+
+AGMSG_INSTALL_RESTORE_STOP=""
+agmsg_install_duet_restore "$SKILL_DIR"
 agmsg_install_pin_sync_mode "$SKILL_DIR" fresh
+[ -n "$AGMSG_INSTALL_RESTORE_STOP" ] || agmsg_install_duet_setup_script "$SKILL_DIR" fresh
 
 # --- Done ---
 agmsg_install_op_phase_begin || exit 1
 configure_codex_sandbox || exit 1
 agmsg_install_op_phase_end || exit 1
 agmsg_install_operation_finish || exit 1
+if [ -n "$AGMSG_INSTALL_RESTORE_STOP" ]; then
+  echo "" >&2
+  echo "  ! Installed to $INSTALL_HOME_SHOWN/.agents/skills/$CMD_NAME/ (version $INSTALLED_VERSION), but stopped: $AGMSG_INSTALL_RESTORE_STOP" >&2
+  exit 1
+fi
 echo ""
 echo "  ✓ Installed to $INSTALL_HOME_SHOWN/.agents/skills/$CMD_NAME/ (version $INSTALLED_VERSION)"
+[ "$AGMSG_INSTALL_NAME_DEFAULTED" != true ] \
+  || echo "    Installed as $CMD_NAME. For a second install next to it, run again with --cmd <name>."
 echo ""
 echo "  Next steps:"
-agmsg_install_restart_guidance
+[ "$AGMSG_INSTALL_OVER_EXISTING" != true ] || agmsg_install_restart_guidance
 agmsg_install_daemon_hint "$SKILL_DIR"
 echo "    Run the command to join a team:"
 echo "       Claude Code:  /$CMD_NAME"
@@ -2570,4 +2886,5 @@ echo "       OpenCode:     \$$CMD_NAME"
 echo "       It will prompt for team name and agent name on first run."
 echo ""
 echo "  Docs: https://agmsg.cc/"
+agmsg_install_star_ask "$SKILL_DIR" fresh
 echo ""

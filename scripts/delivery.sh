@@ -78,6 +78,15 @@ RUN_DIR="$SKILL_DIR/run"
 . "$SCRIPT_DIR/lib/shquote.sh"
 # shellcheck disable=SC1091
 . "$SCRIPT_DIR/lib/terminal-registry.sh"
+# shellcheck disable=SC1091
+. "$SCRIPT_DIR/lib/delivery-terminal.sh"
+# Set by agmsg_delivery_terminal (lib/delivery-terminal.sh).
+DELIVERY_TERMINAL=""
+DELIVERY_TERMINAL_SOURCE=none
+DELIVERY_TERMINAL_WHY=""
+INSTALL_TERMINAL_STATE=absent
+INSTALL_TERMINAL=""
+INSTALL_TERMINAL_WHY=""
 _agmsg_shq() { agmsg_shq "$1"; }
 
 # Prints the "run this from a normal shell instead" recovery line for a
@@ -827,6 +836,12 @@ do_set() {
       exit 1 ;;
   esac
 
+  # Third: does the TERMINAL this seat runs under carry the mode? A terminal
+  # with no pane and no resident watcher cannot run a Monitor whatever the type
+  # supports. A stated error on a mode the terminal cannot do, before any file is
+  # touched; a terminal that declares no list carries every mode.
+  agmsg_delivery_check_terminal_mode "$MODE" "$TYPE" "$PROJECT" || exit 1
+
   apply_settings "$TYPE" "$PROJECT" "$MODE"
 
   echo "Delivery mode set to '$MODE' for $PROJECT ($TYPE)"
@@ -1004,9 +1019,13 @@ do_status() {
   # global watcher state below.
   # Mode + per-type status detail come from the type's delivery plug
   # (agmsg_delivery_status); default is JSON event-hooks, rule-file types override.
+  # Set when this project receives through agmsgd, so the Monitor and Codex
+  # bridge advice below (which is about the other modes) is not given here.
+  local AGMSG_STATUS_ON_AGMSGD=""
   if [ -n "$TYPE" ] && [ -n "$PROJECT" ]; then
     agmsg_delivery_load_plug "$TYPE"
     if _status_project_on_agmsgd "$TYPE" "$PROJECT"; then
+      AGMSG_STATUS_ON_AGMSGD=1
       # The hooks file can still hold Monitor hooks from before the project
       # went to agmsgd; reporting them as the mode made a session start a Monitor.
       local hooks_out
@@ -1021,8 +1040,8 @@ do_status() {
       agmsg_delivery_status "$TYPE" "$PROJECT"
       [ -z "${STATUS_AGMSGD_NOTE:-}" ] || echo "note: $STATUS_AGMSGD_NOTE"
     fi
-    case "$TYPE" in
-      claude-code)
+    case "$TYPE:$AGMSG_STATUS_ON_AGMSGD" in
+      claude-code:)
         cat <<'EOF'
 note: status reports configured hooks only. For real-time delivery, Claude Code
 must also have a generic Monitor task running in the current session whose
@@ -1038,6 +1057,30 @@ EOF
   agmsg_delivery_runtime_status "$TYPE" "$PROJECT"
 
   print_terminal_status "$SESSION_ID"
+  print_modes_here "$TYPE" "$PROJECT"
+}
+
+# The delivery modes that can be chosen here: the type's list narrowed by the
+# terminal's. Says where the terminal came from, so "detected" (no seat of this
+# project has recorded one yet) is never read as "recorded".
+print_modes_here() {   # <type> <project>
+  local type="$1" project="$2" eff
+  agmsg_delivery_terminal "$type" "$project"
+  eff="$(agmsg_delivery_effective_modes "$type" "$DELIVERY_TERMINAL")"
+  if [ "$DELIVERY_TERMINAL_SOURCE" = invalid ]; then
+    echo "modes here: $eff ($DELIVERY_TERMINAL_WHY; the type's own modes, no terminal narrowing)"
+  elif [ -n "$DELIVERY_TERMINAL" ]; then
+    echo "modes here: $eff (terminal $DELIVERY_TERMINAL, $DELIVERY_TERMINAL_SOURCE)"
+    if [ "$DELIVERY_TERMINAL_SOURCE" = recorded ]; then
+      local report
+      report="$(agmsg_delivery_record_report)"
+      case "$report" in
+        *mismatch=*) echo "note: this session is not under the recorded terminal (${report#record=* }); nothing was switched" ;;
+      esac
+    fi
+  else
+    echo "modes here: $eff (terminal not identified)"
+  fi
 }
 
 kill_all_watchers() {

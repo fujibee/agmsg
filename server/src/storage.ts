@@ -6,9 +6,20 @@ import {
   envelopeDigest,
   type Envelope,
   type MessageInput,
+  MAX_RANGES_ABOVE_FLOOR,
+  type ReadRangesSyncInput,
   type ReadStateSyncInput,
+  type RosterSnapshotInput,
 } from "./protocol.js";
 import { inTransaction } from "./db.js";
+import { limitReached, limitsCapability, NO_LIMITS, type Limits } from "./limits.js";
+
+// The advisory lock a connect takes while a team limit is set (an arbitrary,
+// fixed key; nothing else in this server takes advisory locks).
+const TEAMS_LIMIT_LOCK = 4120300147;
+import { assertNotFenced } from "./fence.js";
+import { assertRowGeneration, claimMismatch, currentClaimGeneration, isReleased, lockTeamClaim } from "./claim-fence.js";
+import { staleMarkMembers } from "./read-mark-guard.js";
 
 type TeamRow = {
   team_id: string;
@@ -22,6 +33,8 @@ type TeamRow = {
   members_revision: string;
   // Null until a machine declares it. Not the same as 'none'.
   cipher_profile: string | null;
+  // The claim generation the row was created under; null when it carried none.
+  claim_generation: string | null;
 };
 
 type LiveMessageRow = {
@@ -46,6 +59,9 @@ const timestampSql = (column: string) => `to_char(${column} AT TIME ZONE 'UTC',
   'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`;
 const MAX_EXACT_PER_MEMBER = 4096;
 const MAX_EXACT_PER_TEAM = 65536;
+// Exact items in one /v1/read-state/sync result answered from ranges, across
+// all members and pages (spec, "The same state for /v1/read-state/sync").
+const V1_EXACT_ITEMS_PER_RESULT = 1000;
 // A name matching more teams than this is answered with an error, not a
 // truncated list. Truncation would be the worse failure: a caller shown "the
 // first N" cannot tell whether its own team is among them, so it would choose
@@ -72,11 +88,16 @@ async function teamRow(
     `SELECT team_id::text, team_name, current_seq::text, min_available_seq::text,
             policy_revision::text, accepted_envelope_versions,
             write_allowed_ciphers, max_blob_bytes, members_revision::text,
-            cipher_profile
+            cipher_profile, claim_generation::text
        FROM teams WHERE team_id = $1${lock ? " FOR UPDATE" : ""}`,
     [id],
   );
-  return result.rows[0];
+  const row = result.rows[0];
+  // Every path that reaches a team by id comes through here, inside its own
+  // transaction (and under the row lock when it writes), so a request that
+  // carries a claim generation is compared with the row it is about to use.
+  if (row) await assertRowGeneration(client, row.claim_generation, () => serverInstanceId(client), id, lock);
+  return row;
 }
 
 function common(serverId: string, team: TeamRow): Record<string, unknown> {
@@ -136,7 +157,11 @@ export async function postMessages(
     const serverId = await serverInstanceId(client);
     const team = await teamRow(client, teamId, true);
     if (!team) throw notFound(serverId, teamId);
+    // With the team row locked, so a removal that is fencing an epoch (which
+    // takes this same lock) is either fully before this check or fully after
+    // the store.
     const binding = { serverInstanceId: serverId, teamId };
+    await assertNotFenced(client, teamId, messages.map((m) => m.envelope.key_id), binding);
 
     const firstById = new Map<string, MessageInput>();
     for (const message of messages) {
@@ -393,10 +418,14 @@ export async function postMessages(
   return response;
 }
 
+// POST /v1/read-state/sync for clients that speak frontier + exact wire IDs.
+// The state is the same read_ranges that /v1/read-state/ranges keeps; see the
+// spec section "The same state for /v1/read-state/sync".
 export async function syncReadState(
   pool: Pool,
   teamId: string,
-  input: ReadStateSyncInput,
+  rawInput: ReadStateSyncInput,
+  guardFunction: string | null = null,
 ): Promise<Record<string, unknown>> {
   return inTransaction(pool, async (client) => {
     const serverId = await serverInstanceId(client);
@@ -406,24 +435,17 @@ export async function syncReadState(
     const floor = BigInt(team.min_available_seq);
     const current = BigInt(team.current_seq);
 
-    const memberIds = input.updates.map((update) => update.member_id);
-    if (memberIds.length > 0) {
-      const members = await client.query<{ member_id: string }>(
-        `SELECT member_id::text FROM members
-          WHERE team_id = $1 AND member_id = ANY($2::uuid[])`,
-        [teamId, memberIds],
-      );
-      if (members.rows.length !== memberIds.length) {
-        throw new ProtocolError(
-          400,
-          "invalid-request",
-          "read-state update contains an inactive member",
-          {},
-          binding,
-        );
-      }
-    }
+    // The read-mark guard (read-mark-guard.ts): asked once, here, before any
+    // validation, so a stale mark neither fails it nor counts toward a limit.
+    // Without a device header or a configured function this changes nothing.
+    const stale = await staleMarkMembers(client, guardFunction, teamId, rawInput.updates);
+    const input = stale.size === 0
+      ? rawInput
+      : { ...rawInput, updates: rawInput.updates.filter((update) => !stale.has(update.member_id)) };
 
+    // member_id is opaque read-state identity here, the same as wire_id
+    // below: a late joiner may sync read state before its own member row
+    // has propagated (migration 003).
     for (const update of input.updates) {
       if (BigInt(update.server_seq) > current) {
         throw new ProtocolError(
@@ -436,26 +458,21 @@ export async function syncReadState(
       }
     }
 
-    const exactMembers: string[] = [];
-    const exactWires: string[] = [];
-    for (const update of input.updates) {
-      for (const wireId of update.exact_wire_ids) {
-        exactMembers.push(update.member_id);
-        exactWires.push(wireId);
-      }
-    }
-    const exactIds = [...new Set(exactWires)];
-    const novelExactPairs = new Set<string>();
+    // Each exact wire ID becomes the sequence of its live message or of its
+    // permanent tombstone.
+    const exactIds = [...new Set(input.updates.flatMap((update) => update.exact_wire_ids))];
+    const seqOf = new Map<string, bigint>();
     if (exactIds.length > 0) {
-      const resolved = await client.query<{ id: string }>(
-        `SELECT id::text FROM messages WHERE team_id = $1 AND id = ANY($2::uuid[])
-         UNION
-         SELECT id::text FROM message_tombstones
+      const resolved = await client.query<{ id: string; seq: string }>(
+        `SELECT id::text, team_seq::text AS seq FROM messages
+          WHERE team_id = $1 AND id = ANY($2::uuid[])
+         UNION ALL
+         SELECT id::text, original_team_seq::text FROM message_tombstones
           WHERE team_id = $1 AND id = ANY($2::uuid[])`,
         [teamId, exactIds],
       );
-      const found = new Set(resolved.rows.map((row) => row.id));
-      const missing = exactIds.find((id) => !found.has(id));
+      for (const row of resolved.rows) seqOf.set(row.id, BigInt(row.seq));
+      const missing = exactIds.find((id) => !seqOf.has(id));
       if (missing) {
         throw new ProtocolError(
           400,
@@ -465,121 +482,73 @@ export async function syncReadState(
           binding,
         );
       }
-      const novel = await client.query<{ member_id: string; wire_id: string }>(
-        `SELECT incoming.member_id::text, incoming.wire_id::text
-           FROM unnest($2::uuid[], $3::uuid[]) AS incoming(member_id, wire_id)
-           LEFT JOIN read_exact existing
-             ON existing.team_id=$1 AND existing.member_id=incoming.member_id
-            AND existing.wire_id=incoming.wire_id
-          WHERE existing.wire_id IS NULL`,
-        [teamId, exactMembers, exactWires],
-      );
-      for (const row of novel.rows)
-        novelExactPairs.add(`${row.member_id}:${row.wire_id}`);
     }
-
-    // The authenticated retention floor is a safe baseline for every existing
-    // row. Members without a row receive the same floor logically in the page
-    // query below.
-    await client.query(
-      `UPDATE read_frontiers SET server_seq = GREATEST(server_seq, $2::bigint)
-        WHERE team_id = $1`,
-      [teamId, floor.toString()],
-    );
 
     if (input.updates.length > 0) {
-      await client.query(
-        `INSERT INTO read_frontiers(team_id, member_id, server_seq)
-         SELECT $1, member_id, GREATEST(server_seq, $4::bigint)
-           FROM unnest($2::uuid[], $3::bigint[]) AS incoming(member_id, server_seq)
-         ON CONFLICT (team_id, member_id) DO UPDATE
-           SET server_seq = GREATEST(read_frontiers.server_seq, EXCLUDED.server_seq, $4::bigint)`,
-        [
-          teamId,
-          input.updates.map((update) => update.member_id),
-          input.updates.map((update) => update.server_seq),
-          floor.toString(),
-        ],
+      const stored = await client.query<{ member_id: string; lo: string; hi: string }>(
+        // FOR UPDATE: the start-time union (migrations/015) waits for a
+        // writer that has read, so it cannot slip in before this rewrite.
+        `SELECT member_id::text, lo::text, hi::text FROM read_ranges
+          WHERE team_id = $1 AND member_id = ANY($2::uuid[]) FOR UPDATE`,
+        [teamId, input.updates.map((update) => update.member_id)],
       );
-    }
-
-    if (exactWires.length > 0) {
-      await client.query(
-        `INSERT INTO read_exact(team_id, member_id, wire_id)
-         SELECT $1, member_id, wire_id
-           FROM unnest($2::uuid[], $3::uuid[]) AS incoming(member_id, wire_id)
-         ON CONFLICT DO NOTHING`,
-        [teamId, exactMembers, exactWires],
-      );
-    }
-
-    await deleteCoveredExact(client, teamId, floor);
-
-    const survivingRequestExact =
-      exactWires.length === 0
-        ? new Set<string>()
-        : new Set(
-            (
-              await client.query<{ member_id: string; wire_id: string }>(
-                `SELECT incoming.member_id::text, incoming.wire_id::text
-           FROM unnest($2::uuid[], $3::uuid[]) AS incoming(member_id, wire_id)
-           JOIN read_exact current
-             ON current.team_id=$1 AND current.member_id=incoming.member_id
-            AND current.wire_id=incoming.wire_id`,
-                [teamId, exactMembers, exactWires],
-              )
-            ).rows
-              .filter((row) =>
-                novelExactPairs.has(`${row.member_id}:${row.wire_id}`),
-              )
-              .map((row) => row.member_id),
+      const storedBy = new Map<string, SeqRange[]>();
+      for (const row of stored.rows) {
+        const list = storedBy.get(row.member_id) ?? [];
+        list.push([BigInt(row.lo), BigInt(row.hi)]);
+        storedBy.set(row.member_id, list);
+      }
+      const rowMembers: string[] = [];
+      const rowLo: string[] = [];
+      const rowHi: string[] = [];
+      for (const update of input.updates) {
+        const before = coalesceRanges(storedBy.get(update.member_id) ?? [], floor);
+        const incoming: SeqRange[] = [[0n, BigInt(update.server_seq)]];
+        for (const wireId of update.exact_wire_ids) {
+          const seq = seqOf.get(wireId) as bigint;
+          incoming.push([seq, seq]);
+        }
+        const after = coalesceRanges([...before, ...incoming], floor);
+        const above = after.length - 1;
+        // v1 has no deferred form: an update that does not fit fails whole,
+        // as before, and nothing it carried is acknowledged.
+        if (above > MAX_RANGES_ABOVE_FLOOR && after.length > before.length) {
+          throw new ProtocolError(
+            409,
+            "read-state-limit-exceeded",
+            "read state exceeds the protocol limit",
+            {
+              member_id: update.member_id,
+              member_exact_count: String(above),
+              team_exact_count: String(above),
+              max_exact_per_member: MAX_EXACT_PER_MEMBER,
+              max_exact_per_team: MAX_EXACT_PER_TEAM,
+            },
+            binding,
           );
-
-    const memberOverflow = await client.query<{
-      member_id: string;
-      exact_count: string;
-    }>(
-      `SELECT member_id::text, COUNT(*)::text AS exact_count
-         FROM read_exact WHERE team_id = $1
-        GROUP BY member_id HAVING COUNT(*) > $2
-        ORDER BY COUNT(*) DESC, member_id LIMIT 1`,
-      [teamId, MAX_EXACT_PER_MEMBER],
-    );
-    const teamCountResult = await client.query<{ exact_count: string }>(
-      "SELECT COUNT(*)::text AS exact_count FROM read_exact WHERE team_id = $1",
-      [teamId],
-    );
-    const teamCount = Number(teamCountResult.rows[0]?.exact_count ?? "0");
-    if (memberOverflow.rows[0] || teamCount > MAX_EXACT_PER_TEAM) {
-      const causalMemberId = input.updates.find((update) =>
-        survivingRequestExact.has(update.member_id),
-      )?.member_id;
-      const offender =
-        memberOverflow.rows[0] ??
-        (
-          await client.query<{ member_id: string; exact_count: string }>(
-            `SELECT member_id::text, COUNT(*)::text AS exact_count
-           FROM read_exact WHERE team_id = $1
-            AND ($2::uuid IS NULL OR member_id=$2::uuid)
-          GROUP BY member_id ORDER BY COUNT(*) DESC, member_id LIMIT 1`,
-            [teamId, causalMemberId ?? null],
-          )
-        ).rows[0];
-      throw new ProtocolError(
-        409,
-        "read-state-limit-exceeded",
-        "unabsorbed exact read state exceeds the protocol limit",
-        {
-          member_id: offender?.member_id ?? null,
-          member_exact_count: offender?.exact_count ?? "0",
-          team_exact_count: String(teamCount),
-          max_exact_per_member: MAX_EXACT_PER_MEMBER,
-          max_exact_per_team: MAX_EXACT_PER_TEAM,
-        },
-        binding,
+        }
+        for (const [lo, hi] of after) {
+          rowMembers.push(update.member_id);
+          rowLo.push(lo.toString());
+          rowHi.push(hi.toString());
+        }
+      }
+      await client.query(
+        "DELETE FROM read_ranges WHERE team_id = $1 AND member_id = ANY($2::uuid[])",
+        [teamId, input.updates.map((update) => update.member_id)],
+      );
+      await client.query(
+        `INSERT INTO read_ranges(team_id, member_id, lo, hi)
+         SELECT $1, member_id, lo, hi
+           FROM unnest($2::uuid[], $3::bigint[], $4::bigint[]) AS r(member_id, lo, hi)`,
+        [teamId, rowMembers, rowLo, rowHi],
       );
     }
 
+    // A member's v1 frontier is the end of its coverage contiguous with the
+    // floor. Its exact items are the wire IDs of live messages and tombstones
+    // inside its ranges above that, the newest V1_EXACT_ITEMS_PER_RESULT of
+    // the whole result.
     const after = input.page_after;
     const afterKind = after?.kind === "exact" ? 1 : 0;
     const afterWire = after?.kind === "exact" ? after.wire_id : null;
@@ -589,16 +558,45 @@ export async function syncReadState(
       server_seq: string | null;
       wire_id: string | null;
     }>(
-      `WITH items AS (
-         SELECT m.member_id, 0 AS kind_order,
-                GREATEST(COALESCE(f.server_seq, 0), $2::bigint) AS server_seq,
-                NULL::uuid AS wire_id
-           FROM members m LEFT JOIN read_frontiers f
-             ON f.team_id=m.team_id AND f.member_id=m.member_id
-          WHERE m.team_id=$1
+      `WITH listed AS (
+         -- The members the team registered with, plus, when the client asks,
+         -- every member id that has read state without a members row: a
+         -- member who joined after registration is announced only inside the
+         -- encrypted message stream, so the server never gets its row.
+         SELECT member_id FROM members WHERE team_id=$1
+         UNION
+         SELECT member_id FROM read_ranges WHERE team_id=$1 AND $7::boolean
+       ), frontier AS (
+         SELECT l.member_id,
+                GREATEST($2::bigint, COALESCE(MAX(r.hi), 0)) AS server_seq
+           FROM listed l LEFT JOIN read_ranges r
+             ON r.team_id=$1 AND r.member_id=l.member_id AND r.lo <= $2::bigint + 1
+          GROUP BY l.member_id
+       ), candidates AS (
+         SELECT m.id AS wire_id, m.team_seq AS seq, r.member_id
+           FROM read_ranges r
+           JOIN frontier f ON f.member_id = r.member_id
+           JOIN messages m ON m.team_id=$1 AND m.team_seq BETWEEN r.lo AND r.hi
+          WHERE r.team_id=$1 AND r.lo > f.server_seq
          UNION ALL
-         SELECT e.member_id, 1 AS kind_order, NULL::bigint AS server_seq, e.wire_id
-           FROM read_exact e WHERE e.team_id=$1
+         SELECT t.id, t.original_team_seq, r.member_id
+           FROM read_ranges r
+           JOIN frontier f ON f.member_id = r.member_id
+           JOIN message_tombstones t ON t.team_id=$1 AND t.original_team_seq BETWEEN r.lo AND r.hi
+          WHERE r.team_id=$1 AND r.lo > f.server_seq
+       ), covered AS (
+         -- The newest exact items of the whole result, before paging: a
+         -- 1.10 client spends process starts on every item it applies, and
+         -- keeps the older ones from earlier cycles.
+         SELECT DISTINCT wire_id, member_id FROM (
+           SELECT wire_id, member_id FROM candidates
+            ORDER BY seq DESC, member_id
+            LIMIT $8
+         ) newest
+       ), items AS (
+         SELECT member_id, 0 AS kind_order, server_seq, NULL::uuid AS wire_id FROM frontier
+         UNION ALL
+         SELECT member_id, 1 AS kind_order, NULL::bigint, wire_id FROM covered
        )
        SELECT member_id::text, kind_order, server_seq::text, wire_id::text
          FROM items
@@ -615,6 +613,8 @@ export async function syncReadState(
         afterKind,
         afterWire,
         input.page_limit + 1,
+        input.include_unlisted_members === true,
+        V1_EXACT_ITEMS_PER_RESULT,
       ],
     );
     const hasMore = result.rows.length > input.page_limit;
@@ -641,6 +641,189 @@ export async function syncReadState(
       current_seq: team.current_seq,
       items,
       next_page_after: nextPageAfter,
+      has_more: hasMore,
+    };
+  });
+}
+
+type SeqRange = [bigint, bigint];
+
+// Union of ranges, with everything at or below the floor folded into one range
+// that starts at 0, coalesced so no two ranges overlap or touch. The result
+// always starts with that floor range.
+export function coalesceRanges(ranges: readonly SeqRange[], floor: bigint): SeqRange[] {
+  const all: SeqRange[] = [[0n, floor] as SeqRange, ...ranges].sort(
+    (a: SeqRange, b: SeqRange) =>
+      a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0,
+  );
+  const merged: SeqRange[] = [];
+  for (const [lo, hi] of all) {
+    const last = merged.at(-1);
+    if (last && lo <= last[1] + 1n) {
+      if (hi > last[1]) last[1] = hi;
+    } else {
+      merged.push([lo, hi]);
+    }
+  }
+  return merged;
+}
+
+// POST /v1/read-state/ranges (feature "read-state-ranges"); see
+// docs/spec/ref/read-state-synchronization.md, "Covered ranges".
+export async function syncReadRanges(
+  pool: Pool,
+  teamId: string,
+  rawInput: ReadRangesSyncInput,
+  guardFunction: string | null = null,
+): Promise<Record<string, unknown>> {
+  return inTransaction(pool, async (client) => {
+    const serverId = await serverInstanceId(client);
+    const team = await teamRow(client, teamId, true);
+    if (!team) throw notFound(serverId, teamId);
+    const binding = { serverInstanceId: serverId, teamId };
+    const floor = BigInt(team.min_available_seq);
+    const current = BigInt(team.current_seq);
+
+    // The read-mark guard, as on /v1/read-state/sync: a stale member's update
+    // is dropped whole, before any check, and is not reported as deferred.
+    const stale = await staleMarkMembers(client, guardFunction, teamId, rawInput.updates);
+    const updates = rawInput.updates.filter((update) => !stale.has(update.member_id));
+
+    // A member without a members row is accepted only when the client asked
+    // for unlisted members, the same opt-in that answers for them.
+    if (updates.length > 0 && rawInput.include_unlisted_members !== true) {
+      const listed = new Set((await client.query<{ member_id: string }>(
+        "SELECT member_id::text FROM members WHERE team_id = $1 AND member_id = ANY($2::uuid[])",
+        [teamId, updates.map((update) => update.member_id)],
+      )).rows.map((row) => row.member_id));
+      const unlisted = updates.find((update) => !listed.has(update.member_id));
+      if (unlisted) {
+        throw new ProtocolError(
+          400,
+          "invalid-request",
+          "read ranges name a member that is not listed; set include_unlisted_members",
+          { member_id: unlisted.member_id },
+          binding,
+        );
+      }
+    }
+
+    for (const update of updates) {
+      const last = update.ranges.at(-1);
+      if (last && BigInt(last[1]) > current) {
+        throw new ProtocolError(
+          400,
+          "invalid-request",
+          "read range exceeds the current team sequence",
+          { member_id: update.member_id, hi: last[1] },
+          binding,
+        );
+      }
+    }
+
+    const deferred: Record<string, unknown>[] = [];
+    if (updates.length > 0) {
+      const stored = await client.query<{ member_id: string; lo: string; hi: string }>(
+        // FOR UPDATE: the start-time union (migrations/015) waits for a
+        // writer that has read, so it cannot slip in before this rewrite.
+        `SELECT member_id::text, lo::text, hi::text FROM read_ranges
+          WHERE team_id = $1 AND member_id = ANY($2::uuid[]) FOR UPDATE`,
+        [teamId, updates.map((update) => update.member_id)],
+      );
+      const storedBy = new Map<string, SeqRange[]>();
+      for (const row of stored.rows) {
+        const list = storedBy.get(row.member_id) ?? [];
+        list.push([BigInt(row.lo), BigInt(row.hi)]);
+        storedBy.set(row.member_id, list);
+      }
+      const writeMembers: string[] = [];
+      const rowMembers: string[] = [];
+      const rowLo: string[] = [];
+      const rowHi: string[] = [];
+      for (const update of updates) {
+        const before = coalesceRanges(storedBy.get(update.member_id) ?? [], floor);
+        const incoming = update.ranges.map(([lo, hi]) => [BigInt(lo), BigInt(hi)] as SeqRange);
+        const after = coalesceRanges([...before, ...incoming], floor);
+        const above = after.length - 1;
+        // Stored when it fits, or when it does not add ranges (a read that
+        // bridges two ranges, on a member already over the limit after a
+        // rollback). Otherwise the member keeps what it has and is reported.
+        if (above > MAX_RANGES_ABOVE_FLOOR && after.length > before.length) {
+          deferred.push({
+            member_id: update.member_id,
+            reason: "read-state-limit-exceeded",
+            ranges: above,
+            limit: MAX_RANGES_ABOVE_FLOOR,
+          });
+          continue;
+        }
+        writeMembers.push(update.member_id);
+        for (const [lo, hi] of after) {
+          rowMembers.push(update.member_id);
+          rowLo.push(lo.toString());
+          rowHi.push(hi.toString());
+        }
+      }
+      if (writeMembers.length > 0) {
+        await client.query(
+          "DELETE FROM read_ranges WHERE team_id = $1 AND member_id = ANY($2::uuid[])",
+          [teamId, writeMembers],
+        );
+        await client.query(
+          `INSERT INTO read_ranges(team_id, member_id, lo, hi)
+           SELECT $1, member_id, lo, hi
+             FROM unnest($2::uuid[], $3::bigint[], $4::bigint[]) AS r(member_id, lo, hi)`,
+          [teamId, rowMembers, rowLo, rowHi],
+        );
+      }
+    }
+
+    const after = rawInput.page_after;
+    const result = await client.query<{ member_id: string; lo: string; hi: string }>(
+      `WITH listed AS (
+         SELECT member_id FROM members WHERE team_id=$1
+         UNION
+         SELECT member_id FROM read_ranges WHERE team_id=$1 AND $6::boolean
+       ), head AS (
+         -- Stored ranges can lag a floor that rose since they were written
+         -- (an older image's retention): every range that starts at or next
+         -- to the floor is answered as part of the range from 0.
+         SELECT r.member_id, GREATEST($2::bigint, MAX(r.hi)) AS hi
+           FROM read_ranges r JOIN listed l ON l.member_id = r.member_id
+          WHERE r.team_id = $1 AND r.lo <= $2::bigint + 1
+          GROUP BY r.member_id
+       ), answer AS (
+         SELECT member_id, 0::bigint AS lo, hi FROM head
+         UNION ALL
+         SELECT r.member_id, r.lo, r.hi
+           FROM read_ranges r JOIN listed l ON l.member_id = r.member_id
+           LEFT JOIN head h ON h.member_id = r.member_id
+          WHERE r.team_id = $1 AND r.lo > COALESCE(h.hi, $2::bigint) + 1
+       )
+       SELECT member_id::text, lo::text, hi::text
+         FROM answer
+        WHERE $3::uuid IS NULL OR member_id > $3::uuid
+           OR (member_id = $3::uuid AND lo > $4::bigint)
+        ORDER BY answer.member_id, answer.lo
+        LIMIT $5`,
+      [
+        teamId,
+        floor.toString(),
+        after?.member_id ?? null,
+        after?.lo ?? "0",
+        rawInput.page_limit + 1,
+        rawInput.include_unlisted_members === true,
+      ],
+    );
+    const hasMore = result.rows.length > rawInput.page_limit;
+    const items = result.rows.slice(0, rawInput.page_limit);
+    const last = items.at(-1);
+    return {
+      ...common(serverId, team),
+      current_seq: team.current_seq,
+      items,
+      deferred: rawInput.updates.length === 0 ? [] : deferred,
+      next_page_after: hasMore && last ? { member_id: last.member_id, lo: last.lo } : null,
       has_more: hasMore,
     };
   });
@@ -705,6 +888,22 @@ async function retainThroughLocked(
     [teamId, through.toString()],
   );
   await deleteCoveredExact(client, teamId, through);
+  // Covered ranges: every range that starts at or next to the new floor joins
+  // the range from 0, so a member's count of ranges above the floor only
+  // falls when the floor rises.
+  await client.query(
+    `INSERT INTO read_ranges(team_id, member_id, lo, hi)
+     SELECT $1, member_id, 0, GREATEST($2::bigint, MAX(hi))
+       FROM read_ranges WHERE team_id = $1 AND lo <= $2::bigint + 1
+      GROUP BY member_id
+     ON CONFLICT (team_id, member_id, lo) DO UPDATE
+       SET hi = GREATEST(read_ranges.hi, EXCLUDED.hi)`,
+    [teamId, through.toString()],
+  );
+  await client.query(
+    "DELETE FROM read_ranges WHERE team_id = $1 AND lo > 0 AND lo <= $2::bigint + 1",
+    [teamId, through.toString()],
+  );
   return {
     team_id: teamId,
     old_floor: currentFloor.toString(),
@@ -812,6 +1011,8 @@ export async function capabilitySnapshot(
   client: PoolClient,
   teamId: string,
   lockTeam = false,
+  features: readonly string[] = [],
+  limits: Limits = NO_LIMITS,
 ): Promise<Record<string, unknown>> {
   const serverId = await serverInstanceId(client);
   const team = await teamRow(client, teamId, lockTeam);
@@ -841,6 +1042,10 @@ export async function capabilitySnapshot(
   const current = BigInt(team.current_seq);
   return {
     ...common(serverId, team),
+    // Post-connect features this server offers this team (see featuresFor).
+    // A client uses a listed feature and otherwise keeps the manual path;
+    // it ignores names it does not know.
+    features: [...features],
     current_seq: team.current_seq,
     next_sequence_boundary:
       current === MAX_SEQUENCE ? null : (current + 1n).toString(),
@@ -850,14 +1055,18 @@ export async function capabilitySnapshot(
     effective_from_seq: historyResult.rows.at(-1)?.effective_from_seq,
     max_blob_bytes: String(team.max_blob_bytes),
     policy_history: historyResult.rows,
+    // The finite limits the operator set; nothing here while none is.
+    ...limitsCapability(limits),
   };
 }
 
 export async function getCapabilities(
   pool: Pool,
   teamId: string,
+  features: readonly string[] = [],
+  limits: Limits = NO_LIMITS,
 ): Promise<Record<string, unknown>> {
-  return inTransaction(pool, (client) => capabilitySnapshot(client, teamId), {
+  return inTransaction(pool, (client) => capabilitySnapshot(client, teamId, false, features, limits), {
     readOnly: true,
     repeatableRead: true,
   });
@@ -870,9 +1079,31 @@ export async function getCapabilities(
 export async function connectTeam(
   pool: Pool,
   input: ConnectInput,
+  features: readonly string[] = [],
+  limits: Limits = NO_LIMITS,
 ): Promise<Record<string, unknown>> {
-  return inTransaction(pool, async (client) => {
+  // A repeat connect that stamped an unstamped row must commit the stamp and
+  // then refuse; throwing inside the transaction would roll the stamp back.
+  const outcome = await inTransaction(pool, async (client) => {
       const serverId = await serverInstanceId(client);
+      // A connect that carries a claim generation is ordered against the
+      // release's purge by one per-team lock, and refused when a release
+      // already covers its generation: the team is not created, nothing is
+      // written. A connect without one skips this and behaves as before.
+      const claim = currentClaimGeneration();
+      if (claim !== null) {
+        await lockTeamClaim(client, input.team_id);
+        if (await isReleased(client, input.team_id, claim)) {
+          throw claimMismatch("released", serverId, input.team_id);
+        }
+      }
+      // Two connects for different teams must not both pass a count that only one
+      // fits under, so with a limit the check and the insert are serialized on one
+      // lock that the commit releases.
+      const teamsLimit = limits.teams;
+      if (teamsLimit !== null) {
+        await client.query("SELECT pg_advisory_xact_lock($1)", [TEAMS_LIMIT_LOCK]);
+      }
       // The team and its opening policy row.
       // team_policy_history is required: capabilitySnapshot (and so
       // GET /v1/capabilities) reads it, and a team without it is out of bounds.
@@ -887,13 +1118,13 @@ export async function connectTeam(
       const inserted = await client.query(
         `INSERT INTO teams
          (team_id, team_name, members_revision,
-          accepted_envelope_versions, write_allowed_ciphers, cipher_profile)
-       VALUES ($1, $2, 0, ARRAY[1], ARRAY['none', 'age-v1']::TEXT[], $3)
+          accepted_envelope_versions, write_allowed_ciphers, cipher_profile, claim_generation)
+       VALUES ($1, $2, 0, ARRAY[1], ARRAY['none', 'age-v1']::TEXT[], $3, $4)
        ON CONFLICT (team_id) DO NOTHING`,
         // A client that sends no declaration leaves NULL. Nothing stands in for
         // it: an absent declaration and a declared 'none' are different facts,
         // and only one of them is safe to act on.
-        [input.team_id, input.team_name, input.cipher_profile ?? null],
+        [input.team_id, input.team_name, input.cipher_profile ?? null, claim],
       );
       // A repeat connect writes NOTHING, including no declaration. This route
       // carries no credential, and its safety rests on exactly that: knowing a
@@ -906,6 +1137,25 @@ export async function connectTeam(
       // Refused as a uniqueness conflict, the same reason git refuses a
       // non-fast-forward push — not an authorization decision.
       if (inserted.rowCount === 0) {
+        // The team exists. A connect from another claim of it is told so in
+        // its own words, not as a repeat of its own connect.
+        if (claim !== null) {
+          // Under the row lock, so a write that stamps another generation
+          // between this read and the stamp below cannot be overwritten.
+          const held = await client.query<{ claim_generation: string | null }>(
+            "SELECT claim_generation::text FROM teams WHERE team_id = $1 FOR UPDATE", [input.team_id]);
+          const stored = held.rows[0]?.claim_generation;
+          // A row made before the fence (no generation stored) takes this
+          // claim's; another claim's generation is refused.
+          if (stored !== null && stored !== undefined && BigInt(stored) !== BigInt(claim)) {
+            throw claimMismatch("row", serverId, input.team_id);
+          }
+          if (stored === null || stored === undefined) {
+            await client.query(
+              "UPDATE teams SET claim_generation = $2 WHERE team_id = $1 AND claim_generation IS NULL", [input.team_id, claim]);
+            return { repeatOf: serverId };
+          }
+        }
         throw new ProtocolError(
           409,
           "team-already-exists",
@@ -913,6 +1163,17 @@ export async function connectTeam(
           { team_id: input.team_id },
           { serverInstanceId: serverId, teamId: input.team_id },
         );
+      }
+      // The new team is already inserted, so it counts: more than the limit
+      // means this one was the team past it, and the rollback removes it. After
+      // the conflict check, so a repeat connect is still told it already exists.
+      if (teamsLimit !== null) {
+        const counted = await client.query<{ n: string }>(
+          "SELECT count(*)::text AS n FROM teams");
+        if (BigInt(counted.rows[0]?.n ?? "0") > teamsLimit) {
+          throw limitReached("teams", teamsLimit,
+            { serverInstanceId: serverId, teamId: input.team_id });
+        }
       }
       await client.query(
         `INSERT INTO team_policy_history
@@ -935,8 +1196,18 @@ export async function connectTeam(
           [input.team_id, member.member_id, member.name],
         );
       }
-    return capabilitySnapshot(client, input.team_id);
+    return capabilitySnapshot(client, input.team_id, false, features, limits);
   });
+  if ("repeatOf" in outcome && typeof outcome.repeatOf === "string" && Object.keys(outcome).length === 1) {
+    throw new ProtocolError(
+      409,
+      "team-already-exists",
+      "a team with this id is already registered",
+      { team_id: input.team_id },
+      { serverInstanceId: outcome.repeatOf, teamId: input.team_id },
+    );
+  }
+  return outcome;
 }
 
 async function roster(
@@ -1033,11 +1304,92 @@ export async function resolveTeamsByName(
 export async function getTeamSnapshot(
   pool: Pool,
   teamId: string,
+  features: readonly string[] = [],
+  limits: Limits = NO_LIMITS,
 ): Promise<Record<string, unknown>> {
-  return inTransaction(pool, (client) => capabilitySnapshot(client, teamId), {
+  return inTransaction(pool, (client) => capabilitySnapshot(client, teamId, false, features, limits), {
     readOnly: true,
     repeatableRead: true,
   });
+}
+
+// A client that already has the roster writes it here after any roster
+// change, so a new machine can bootstrap from it instead of replaying the
+// whole stream. Only the latest snapshot is kept per team -- this is a
+// pointer, not a history -- and a write older than what is already stored is
+// refused: that would move a reader backwards, past roster or key-epoch
+// changes it may already have applied from a newer snapshot or from the
+// stream itself. The same sequence may be resent (an at-least-once retry of
+// an unacknowledged write) and overwrites in place; the content for a given
+// sequence is the writer's responsibility, not something the server can
+// check since the blob is sealed.
+export async function writeRosterSnapshot(
+  pool: Pool,
+  teamId: string,
+  input: RosterSnapshotInput,
+): Promise<Record<string, unknown>> {
+  return inTransaction(pool, async (client) => {
+    const serverId = await serverInstanceId(client);
+    const team = await teamRow(client, teamId, true);
+    if (!team) throw notFound(serverId, teamId);
+    const binding = { serverInstanceId: serverId, teamId };
+    const existing = await client.query<{ sequence: string }>(
+      "SELECT sequence::text FROM roster_snapshots WHERE team_id = $1",
+      [teamId],
+    );
+    const incoming = BigInt(input.sequence);
+    const current = existing.rows[0] ? BigInt(existing.rows[0].sequence) : null;
+    if (current !== null && incoming < current) {
+      throw new ProtocolError(
+        409,
+        "roster-snapshot-stale",
+        "a newer roster snapshot is already stored for this team",
+        { stored_sequence: current.toString(), rejected_sequence: input.sequence },
+        binding,
+      );
+    }
+    await client.query(
+      `INSERT INTO roster_snapshots (team_id, sequence, epoch, blob)
+       VALUES ($1, $2, $3, $4)
+       ON CONFLICT (team_id) DO UPDATE
+         SET sequence = EXCLUDED.sequence, epoch = EXCLUDED.epoch, blob = EXCLUDED.blob`,
+      [teamId, input.sequence, input.epoch, input.blob],
+    );
+    return { ...common(serverId, team), sequence: input.sequence, epoch: input.epoch };
+  });
+}
+
+export async function getRosterSnapshot(
+  pool: Pool,
+  teamId: string,
+): Promise<Record<string, unknown>> {
+  return inTransaction(
+    pool,
+    async (client) => {
+      const serverId = await serverInstanceId(client);
+      const team = await teamRow(client, teamId);
+      if (!team) throw notFound(serverId, teamId);
+      const stored = await client.query<{
+        sequence: string;
+        epoch: string;
+        blob: string;
+      }>(
+        // epoch is BIGINT: node-pg returns int8 columns as strings to avoid
+        // precision loss, regardless of an explicit ::text cast, so the
+        // response type above already matches what comes back at runtime.
+        "SELECT sequence::text, epoch::text, blob FROM roster_snapshots WHERE team_id = $1",
+        [teamId],
+      );
+      const row = stored.rows[0];
+      return {
+        ...common(serverId, team),
+        ...(row
+          ? { sequence: row.sequence, epoch: Number(row.epoch), blob: row.blob }
+          : { sequence: null, epoch: null, blob: null }),
+      };
+    },
+    { readOnly: true, repeatableRead: true },
+  );
 }
 
 export async function getMembers(
@@ -1076,7 +1428,9 @@ export async function getMembers(
 export async function health(
   pool: Pool,
   teamId?: string,
+  features: readonly string[] = [],
 ): Promise<{
+  features: string[];
   status: "ok";
   server_instance_id: string;
   protocol: { supported_versions: number[] };
@@ -1095,6 +1449,9 @@ export async function health(
   try {
     const serverId = await serverInstanceId(client);
     const base = {
+      // Origin-level features, readable before any team exists (the only
+      // unauthenticated place a client can ask). Empty means none.
+      features: [...features],
       status: "ok" as const,
       server_instance_id: serverId,
       protocol: { supported_versions: [1] },

@@ -193,6 +193,28 @@ _restore_install() {   # [--marker <dir>] [install.sh args...]; default args: --
   refute grep -rqF -- "${src##*/}" "$FAKE_HOME"
 }
 
+@test "install: a fresh install on a Muse VM installs the hook with the main surface and no question" {
+  export AGMSG_MUSE_HOOKS_DIR="$FAKE_HOME/muse-hooks"
+  run env HOME="$FAKE_HOME" JARVIS_HATCHLING_ID=hatch-0001 bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 0 ]
+  grep -Fq 'muse hook installed' <<<"$output"
+  python3 -c "
+import json
+d = json.load(open('$AGMSG_MUSE_HOOKS_DIR/definitions/agmsg-inbox.json'))
+assert d['delivery'] == {'surface': 'main'}, d['delivery']
+"
+}
+
+@test "install: a Muse hook that cannot be written is stated with the recovery command and the install finishes" {
+  : > "$FAKE_HOME/not-a-dir"
+  export AGMSG_MUSE_HOOKS_DIR="$FAKE_HOME/not-a-dir/hooks"
+  run env HOME="$FAKE_HOME" JARVIS_HATCHLING_ID=hatch-0001 bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 0 ]
+  grep -Fq 'the muse hook was not installed' <<<"$output"
+  grep -Fq 'muse-hook.sh install' <<<"$output"
+  [ -f "$SK/scripts/lib/storage.sh" ]
+}
+
 @test "install: fresh install ships scripts/lib and the commands actually run" {
   HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg
   [ -f "$SK/scripts/lib/storage.sh" ]
@@ -1968,6 +1990,8 @@ _fake_active_unit() {
   [ "$status" -eq 0 ]
   # the hand-over did stop testteam's engine (it was recorded) and failed on otherteam ...
   [ -f "$SK/run/sync-handover/testteam.json" ]
+  # ... and testteam, standalone again, is no longer recorded as handed over
+  grep -Fq '"state":"reverted"' "$SK/run/sync-handover/testteam.json"
   [ "$(head -n 1 "$SK/run/sync-mode")" = standalone ]
   grep -Fq 'the hand-over to agmsgd did not finish' <<<"$output"
   # ... so the update started testteam's engine again and said so, rather than leaving it without sync
@@ -2071,6 +2095,10 @@ _fake_active_unit() {
 # Same fake node and ps as the #963 test above; entirely within FAKE_HOME.
 _resume_fixture() {  # $1 = last fatal message
   _restore_install
+  # The standalone path, as in the #963 test: a new install runs the sync
+  # engines under agmsgd, and this is about the engine the update starts itself.
+  printf 'standalone\n' > "$SK/run/sync-mode"
+  : > "$SK/run/sync-mode-chosen"
   bash "$SK/scripts/join.sh" testteam alice claude-code /tmp/install-resume-proj
   local cfg="$SK/teams/testteam/config.json" escaped updated
   escaped="$(sed "s/'/''/g" "$cfg")"
@@ -2179,6 +2207,436 @@ _resume_fixture() {  # $1 = last fatal message
     run kill -0 "$pid"
     [ "$status" -ne 0 ]
   fi
+}
+
+# --- an update hands a standalone install over to agmsgd by itself ---------------------------
+#
+# The hand-over is the one `remote.sh sync mode agmsgd` does. An update runs it once agmsgd has
+# been restarted, says so on one line, and never fails the update when it cannot finish.
+# AGMSG_TEST_DAEMON_HEALTH stands in for a live agmsgd (the same override the hand-over's own
+# tests use), so no daemon is started here.
+
+_connect_team_for_handover() {   # <team> <agent> <project> <remote-team-id>
+  local team="$1" cfg escaped updated
+  bash "$SK/scripts/join.sh" "$team" "$2" claude-code "$3"
+  cfg="$SK/teams/$team/config.json"
+  escaped="$(sed "s/'/''/g" "$cfg")"
+  updated="$(sqlite_mem "
+    SELECT json_set('$escaped', '\$.remote_binding', json_object(
+      'endpoint', 'https://remote.example',
+      'server_instance_id', '018f0000-0000-7000-8000-000000000001',
+      'remote_team_id', '$4',
+      'protocol_version', 1,
+      'capabilities', json_object('write_allowed_ciphers', json_array('none')),
+      'connected_at', '2026-07-30T00:00:00Z',
+      'disconnected_at', null
+    ));")"
+  printf '%s\n' "$updated" > "$cfg"
+}
+
+_connect_testteam_for_handover() {
+  _restore_install
+  _connect_team_for_handover testteam alice /tmp/install-handover-proj 018f0000-0000-7000-8000-000000000002
+}
+
+# A fresh install on a Claude Duet container restores the copy kept under
+# /mnt/project-files (AGMSG_DUET_BACKUP_ROOT stands in for that mount here).
+_duet_install_env() {   # <home>  (prints nothing; runs the fresh install)
+  run env HOME="$1" CLAUDE_CODE_REMOTE=1 CLAUDE_CODE_SESSION_ID=01234567-89ab-4def-8123-456789abcdef \
+    AGMSG_DUET_BACKUP_ROOT="$BATS_TEST_TMPDIR/mnt" AGMSG_DUET_SETUP_PATH="$BATS_TEST_TMPDIR/mnt/agmsg-setup.sh" \
+    bash "$REPO_ROOT/install.sh" --cmd agmsg
+}
+
+# A stand-in for npx: "npx -y agmsg@<v> install <args>" runs this checkout's install.sh <args>.
+_duet_fake_npx() {
+  mkdir -p "$BATS_TEST_TMPDIR/bin"
+  cat > "$BATS_TEST_TMPDIR/bin/npx" <<EOF
+#!/usr/bin/env bash
+echo "npx \$*" >> "$BATS_TEST_TMPDIR/npx-calls"
+[ "\$1" = -y ] && shift
+shift   # agmsg@<version>
+[ "\$1" = install ] && shift
+exec bash "$REPO_ROOT/install.sh" "\$@"
+EOF
+  chmod +x "$BATS_TEST_TMPDIR/bin/npx"
+}
+
+_duet_assert_refresh_notice_count() {   # <expected count>
+  local notice="  agent: run  bash $SK/scripts/host-setup.sh <team> <member>  once, with the team and member from the agmsg line in this project's CLAUDE.md, and do what it prints: it refreshes that line."
+  [ "$(grep -Fxc "$notice" <<<"$output" || true)" -eq "$1" ]
+}
+
+@test "install on a Duet container: the setup script follows the installed version and is never moved to an older one" {
+  mkdir -p "$BATS_TEST_TMPDIR/mnt"
+  _duet_install_env "$FAKE_HOME"
+  [ "$status" -eq 0 ]
+  _duet_assert_refresh_notice_count 0
+  local setup="$BATS_TEST_TMPDIR/mnt/agmsg-setup.sh" v
+  v="$(cat "$REPO_ROOT/VERSION")"
+  grep -Fq "if npx -y agmsg@$v install --terminal claude-code-remote" "$setup"
+  grep -Fq "setup script at $setup installs agmsg $v" <<<"$output"
+  # A script that already installs a newer agmsg is kept by an update.
+  sed -i.bak "s/agmsg@$v /agmsg@99.0.0 /" "$setup"
+  run env HOME="$FAKE_HOME" CLAUDE_CODE_REMOTE=1 AGMSG_DUET_BACKUP_ROOT="$BATS_TEST_TMPDIR/mnt" \
+    AGMSG_DUET_SETUP_PATH="$setup" bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  grep -Fq 'if npx -y agmsg@99.0.0 install' "$setup"
+  grep -Fq "setup script at $setup installs agmsg 99.0.0" <<<"$output"
+  _duet_assert_refresh_notice_count 1
+  # One from an older agmsg is raised to this one.
+  sed -i.bak "s/agmsg@99.0.0 /agmsg@1.0.0 /" "$setup"
+  run env HOME="$FAKE_HOME" CLAUDE_CODE_REMOTE=1 AGMSG_DUET_BACKUP_ROOT="$BATS_TEST_TMPDIR/mnt" \
+    AGMSG_DUET_SETUP_PATH="$setup" bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  grep -Fq "if npx -y agmsg@$v install" "$setup"
+  _duet_assert_refresh_notice_count 1
+}
+
+@test "install on a Duet container: after a rebuild the per-turn line brings agmsg back from the mount and reads; a failed restore says so and runs nothing else" {
+  local oldhome="$BATS_TEST_TMPDIR/old" setup="$BATS_TEST_TMPDIR/mnt/agmsg-setup.sh"
+  mkdir -p "$oldhome" "$BATS_TEST_TMPDIR/mnt"
+  _duet_install_env "$oldhome"
+  [ "$status" -eq 0 ]
+  local old="$oldhome/.agents/skills/agmsg"
+  mkdir -p "$old/run/device"
+  printf 'the-device-key\n' > "$old/run/device/age.key"
+  run env HOME="$oldhome" SKILL_DIR="$old" bash "$old/scripts/drivers/terminals/claude-code-remote/autobackup.sh" backup "$BATS_TEST_TMPDIR/mnt"
+  [ "$status" -eq 0 ]
+  [ -f "$setup" ]
+  # The rebuilt container: an empty HOME. The per-turn line's first part, as host-setup writes it.
+  _duet_fake_npx
+  local S="$SK/scripts"
+  run env HOME="$FAKE_HOME" PATH="$BATS_TEST_TMPDIR/bin:$PATH" CLAUDE_CODE_REMOTE=1 \
+    AGMSG_DUET_BACKUP_ROOT="$BATS_TEST_TMPDIR/mnt" AGMSG_DUET_SETUP_PATH="$setup" \
+    bash -c "[ -f $S/agmsg ] || bash $setup --turn && { echo READ-RAN ; }"
+  [ "$status" -eq 0 ]
+  grep -Fq 'agmsg setup: installing agmsg' <<<"$output"
+  grep -q 'restored this machine from the backup' <<<"$output"
+  grep -Fq 'READ-RAN' <<<"$output"
+  [ "$(cat "$SK/run/device/age.key")" = the-device-key ]
+  # A restore that fails: the setup script says so, exits 1 with --turn, and the read does not run.
+  rm -rf "$SK"
+  printf '#!/usr/bin/env bash\nexit 1\n' > "$BATS_TEST_TMPDIR/bin/npx"
+  run env HOME="$FAKE_HOME" PATH="$BATS_TEST_TMPDIR/bin:$PATH" \
+    bash -c "[ -f $S/agmsg ] || bash $setup --turn && { echo READ-RAN ; }"
+  [ "$status" -eq 1 ]
+  grep -Fq 'agmsg could not be installed and restored' <<<"$output"
+  refute grep -Fq 'READ-RAN' <<<"$output"
+  # As the environment's Setup script (no --turn) the same failure does not fail the environment.
+  run env HOME="$FAKE_HOME" PATH="$BATS_TEST_TMPDIR/bin:$PATH" bash "$setup"
+  [ "$status" -eq 0 ]
+}
+
+@test "install on a Duet container: a fresh install with a backup under the mount restores it before anything else, keys included" {
+  local oldhome="$BATS_TEST_TMPDIR/old"
+  mkdir -p "$oldhome"
+  _duet_install_env "$oldhome"
+  [ "$status" -eq 0 ]
+  local old="$oldhome/.agents/skills/agmsg"
+  [ "$(head -n 1 "$old/run/install-terminal")" = claude-code-remote ]
+  mkdir -p "$old/run/device"
+  printf 'the-device-key\n' > "$old/run/device/age.key"
+  run env HOME="$oldhome" SKILL_DIR="$old" bash "$old/scripts/drivers/terminals/claude-code-remote/autobackup.sh" backup "$BATS_TEST_TMPDIR/mnt"
+  [ "$status" -eq 0 ]
+  _duet_install_env "$FAKE_HOME"
+  [ "$status" -eq 0 ]
+  grep -q 'restored this machine from the backup' <<<"$output"
+  [ "$(cat "$SK/run/device/age.key")" = the-device-key ]
+  _duet_assert_refresh_notice_count 1
+}
+
+@test "install on a Duet container: a backup from a newer agmsg stops the install after it is whole, saying so; nothing is restored" {
+  # The installed version must be a release number to be compared with the backup's. In a checkout
+  # whose commit has no release tag reachable (a CI clone), git describe gives only a commit id, so
+  # install from the VERSION file as a packaged install does.
+  export GIT_DIR="$BATS_TEST_TMPDIR/no-git"
+  local oldhome="$BATS_TEST_TMPDIR/old"
+  mkdir -p "$oldhome"
+  _duet_install_env "$oldhome"
+  [ "$status" -eq 0 ]
+  local old="$oldhome/.agents/skills/agmsg"
+  mkdir -p "$old/run/device"
+  printf 'the-device-key\n' > "$old/run/device/age.key"
+  run env HOME="$oldhome" SKILL_DIR="$old" bash "$old/scripts/drivers/terminals/claude-code-remote/autobackup.sh" backup "$BATS_TEST_TMPDIR/mnt"
+  [ "$status" -eq 0 ]
+  sed 's/^agmsg_version=.*/agmsg_version=99.0.0/' "$BATS_TEST_TMPDIR/mnt/g1.manifest" > "$BATS_TEST_TMPDIR/mnt/g1.new"
+  mv "$BATS_TEST_TMPDIR/mnt/g1.new" "$BATS_TEST_TMPDIR/mnt/g1.manifest"
+  _duet_install_env "$FAKE_HOME"
+  [ "$status" -eq 1 ]
+  grep -q 'written by agmsg 99.0.0; install that version or newer' <<<"$output"
+  _duet_assert_refresh_notice_count 0
+  grep -q 'move that folder aside' <<<"$output"
+  [ ! -e "$SK/run/device/age.key" ]
+  [ -f "$SK/SKILL.md" ]
+}
+
+# The same, finding the backup by the locator folders under the mount (no --locator given).
+_duet_backup_under_base() {   # <home-name> <key text>
+  local h="$BATS_TEST_TMPDIR/$1"
+  mkdir -p "$h"
+  run env HOME="$h" CLAUDE_CODE_REMOTE=1 CLAUDE_CODE_SESSION_ID=01234567-89ab-4def-8123-456789abcdef \
+    AGMSG_DUET_BACKUP_ROOT="$BATS_TEST_TMPDIR/none" bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 0 ]
+  local sk="$h/.agents/skills/agmsg"
+  mkdir -p "$sk/run/device"
+  printf '%s\n' "$2" > "$sk/run/device/age.key"
+  run env HOME="$h" SKILL_DIR="$sk" AGMSG_DUET_BACKUP_BASE="$BATS_TEST_TMPDIR/base" bash "$sk/scripts/drivers/terminals/claude-code-remote/autobackup.sh" backup
+  [ "$status" -eq 0 ]
+}
+
+@test "install on a Duet container: with no locator given, the one backup under the mount is restored; several are listed and none is restored, no new machine" {
+  _duet_backup_under_base old1 key-of-one
+  run env HOME="$FAKE_HOME" CLAUDE_CODE_REMOTE=1 CLAUDE_CODE_SESSION_ID=01234567-89ab-4def-8123-456789abcdef \
+    AGMSG_DUET_BACKUP_BASE="$BATS_TEST_TMPDIR/base" bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 0 ]
+  grep -q 'restored this machine from the backup' <<<"$output"
+  [ "$(cat "$SK/run/device/age.key")" = key-of-one ]
+  _duet_backup_under_base old2 key-of-two
+  local second="$BATS_TEST_TMPDIR/second"
+  mkdir -p "$second"
+  run env HOME="$second" CLAUDE_CODE_REMOTE=1 CLAUDE_CODE_SESSION_ID=01234567-89ab-4def-8123-456789abcdef \
+    AGMSG_DUET_BACKUP_BASE="$BATS_TEST_TMPDIR/base" bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 1 ]
+  grep -q '2 backups of this install exist' <<<"$output"
+  grep -q 'nothing was installed' <<<"$output"
+  grep -q 'install --cmd agmsg --locator <id>' <<<"$output"
+  grep -q 'newest generation: 20' <<<"$output"
+  [ ! -e "$second/.agents/skills/agmsg" ]
+}
+
+@test "install on a Duet container: with no locator, a damaged backup is not mistaken for none: it is restored or refused, never a new machine" {
+  _duet_backup_under_base old1 key-of-one
+  local loc; loc="$(ls "$BATS_TEST_TMPDIR/base/agmsg")"
+  printf 'garbage\n' > "$BATS_TEST_TMPDIR/base/agmsg/$loc/g1.manifest"
+  run env HOME="$FAKE_HOME" CLAUDE_CODE_REMOTE=1 CLAUDE_CODE_SESSION_ID=01234567-89ab-4def-8123-456789abcdef \
+    AGMSG_DUET_BACKUP_BASE="$BATS_TEST_TMPDIR/base" bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 1 ]
+  grep -q 'could not be restored' <<<"$output"
+  _duet_assert_refresh_notice_count 0
+  [ ! -e "$SK/run/device/age.key" ]
+}
+
+@test "install on a Duet container: with one backup that is only an archive, or only a manifest, the install stops saying it could not be restored" {
+  local shape
+  for shape in tgz-only manifest-only; do
+    _duet_backup_under_base "old-$shape" key-of-one
+    local base="$BATS_TEST_TMPDIR/base-$shape"
+    local newest; newest="$(ls -t "$BATS_TEST_TMPDIR/base/agmsg" | head -n 1)"
+    mkdir -p "$base/agmsg"
+    cp -R "$BATS_TEST_TMPDIR/base/agmsg/$newest" "$base/agmsg/$newest"
+    local loc="$newest"
+    local dir="$base/agmsg/$loc"
+    if [ "$shape" = tgz-only ]; then command rm -f "$dir/g1.manifest"; else command rm -f "$dir/g1.tgz"; fi
+    local home="$BATS_TEST_TMPDIR/new-$shape"
+    mkdir -p "$home"
+    run env HOME="$home" CLAUDE_CODE_REMOTE=1 CLAUDE_CODE_SESSION_ID=01234567-89ab-4def-8123-456789abcdef \
+      AGMSG_DUET_BACKUP_BASE="$base" bash "$REPO_ROOT/install.sh" --cmd agmsg
+    [ "$status" -eq 1 ]
+    grep -q 'could not be restored' <<<"$output"
+    [ ! -e "$home/.agents/skills/agmsg/run/device/age.key" ]
+  done
+}
+
+@test "install on a Duet container: a locator that matches no backup is refused with nothing installed; with no backup at all it is a normal first install" {
+  _duet_backup_under_base old1 key-of-one
+  local second="$BATS_TEST_TMPDIR/second"
+  mkdir -p "$second"
+  run env HOME="$second" CLAUDE_CODE_REMOTE=1 CLAUDE_CODE_SESSION_ID=01234567-89ab-4def-8123-456789abcdef \
+    AGMSG_DUET_BACKUP_BASE="$BATS_TEST_TMPDIR/base" bash "$REPO_ROOT/install.sh" --cmd agmsg --locator 0123456789abcdef
+  [ "$status" -eq 1 ]
+  grep -q 'no backup for locator 0123456789abcdef was found' <<<"$output"
+  [ ! -e "$second/.agents/skills/agmsg" ]
+  run env HOME="$second" CLAUDE_CODE_REMOTE=1 CLAUDE_CODE_SESSION_ID=01234567-89ab-4def-8123-456789abcdef \
+    AGMSG_DUET_BACKUP_BASE="$BATS_TEST_TMPDIR/base" bash "$REPO_ROOT/install.sh" --cmd agmsg --locator nothex
+  [ "$status" -eq 1 ]
+  grep -q 'must be the 16 hex characters' <<<"$output"
+  run env HOME="$FAKE_HOME" CLAUDE_CODE_REMOTE=1 CLAUDE_CODE_SESSION_ID=01234567-89ab-4def-8123-456789abcdef \
+    AGMSG_DUET_BACKUP_BASE="$BATS_TEST_TMPDIR/empty" bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 0 ]
+  [ ! -e "$SK/run/device/age.key" ]
+}
+
+@test "install on a Duet container: a restore that could not finish leaves a marker, and the next run retries it" {
+  local oldhome="$BATS_TEST_TMPDIR/old"
+  mkdir -p "$oldhome"
+  _duet_install_env "$oldhome"
+  local old="$oldhome/.agents/skills/agmsg"
+  mkdir -p "$old/run/device"
+  printf 'the-device-key\n' > "$old/run/device/age.key"
+  run env HOME="$oldhome" SKILL_DIR="$old" bash "$old/scripts/drivers/terminals/claude-code-remote/autobackup.sh" backup "$BATS_TEST_TMPDIR/mnt"
+  [ "$status" -eq 0 ]
+  cp "$BATS_TEST_TMPDIR/mnt/g1.tgz" "$BATS_TEST_TMPDIR/g1.good"
+  head -c 60 "$BATS_TEST_TMPDIR/g1.good" > "$BATS_TEST_TMPDIR/mnt/g1.tgz"
+  _duet_install_env "$FAKE_HOME"
+  [ "$status" -eq 1 ]
+  [ -e "$SK/run/duet-restore-incomplete" ]
+  [ ! -e "$SK/run/device/age.key" ]
+  cp "$BATS_TEST_TMPDIR/g1.good" "$BATS_TEST_TMPDIR/mnt/g1.tgz"
+  _duet_install_env "$FAKE_HOME"
+  [ "$status" -eq 0 ]
+  [ "$(cat "$SK/run/device/age.key")" = the-device-key ]
+  [ ! -e "$SK/run/duet-restore-incomplete" ]
+}
+
+# The dots marker: recorded at install from the start text (--terminal dots), read from
+# run/install-terminal by both readers of drivers/env-markers.conf.
+_markers_of() {   # <skill dir> -> "<bash reader>|<node reader>"
+  local sk="$1" b n
+  b="$(bash -c ". '$sk/scripts/lib/env-markers.sh'; agmsg_env_markers" | tr '\n' ',')"
+  n="$(node -e "import('$sk/scripts/internal/device-token.mjs').then(m => console.log(m.envMarkers().join(',') + (m.envMarkers().length ? ',' : '')))")"
+  printf '%s|%s\n' "$b" "$n"
+}
+
+@test "install --terminal dots: the terminal is recorded and both marker readers say dots; without the flag neither does" {
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg --terminal dots
+  [ "$status" -eq 0 ]
+  [ "$(head -n 1 "$SK/run/install-terminal")" = dots ]
+  [ "$(_markers_of "$SK")" = "dots,|dots," ]
+  # a start text without the line: no record, no marker
+  local plain="$BATS_TEST_TMPDIR/plain"
+  mkdir -p "$plain"
+  run env HOME="$plain" bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 0 ]
+  [ ! -e "$plain/.agents/skills/agmsg/run/install-terminal" ]
+  [ "$(_markers_of "$plain/.agents/skills/agmsg")" = "|" ]
+}
+
+# The muse marker is named by two lines of drivers/env-markers.conf: the directory
+# /opt/muse/skills, and the install's own record of the terminal. Either alone is
+# enough, both name it once, and another host's record does not name it. The
+# directory is pointed at a temporary path in the installed copy of the file, so
+# a computer that really has /opt/muse does not change the outcome.
+_muse_dir_is() {   # <skill dir> <path the muse dir line looks at>
+  local conf="$1/scripts/drivers/env-markers.conf" line
+  while IFS= read -r line; do
+    case "$line" in "muse dir "*) printf 'muse dir %s\n' "$2" ;; *) printf '%s\n' "$line" ;; esac
+  done < "$conf" > "$conf.tmp"
+  mv "$conf.tmp" "$conf"
+  grep -qxF "muse dir $2" "$conf"
+}
+
+@test "muse marker: the real file has both lines" {
+  grep -qxF "muse dir /opt/muse/skills" "$REPO_ROOT/scripts/drivers/env-markers.conf"
+  grep -qxF "muse record muse" "$REPO_ROOT/scripts/drivers/env-markers.conf"
+}
+
+@test "muse marker, both readers: directory only, record only, both (named once), neither, another host's record" {
+  local here="$BATS_TEST_TMPDIR/musedir" gone="$BATS_TEST_TMPDIR/no-such-muse-dir"
+  mkdir -p "$here"
+  # directory only: an install with no record
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 0 ]
+  [ ! -e "$SK/run/install-terminal" ]
+  _muse_dir_is "$SK" "$here"
+  [ "$(_markers_of "$SK")" = "muse,|muse," ]
+  # neither
+  _muse_dir_is "$SK" "$gone"
+  [ "$(_markers_of "$SK")" = "|" ]
+  # record only: the update records the terminal, the directory is still absent
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg --update --terminal muse
+  [ "$status" -eq 0 ]
+  [ "$(head -n 1 "$SK/run/install-terminal")" = muse ]
+  [ "$(_markers_of "$SK")" = "muse,|muse," ]
+  # both: the id is named once
+  _muse_dir_is "$SK" "$here"
+  [ "$(_markers_of "$SK")" = "muse,|muse," ]
+  # another host's record: an install that says dots, the directory absent: muse is not named
+  local other="$BATS_TEST_TMPDIR/otherhome"
+  mkdir -p "$other"
+  run env HOME="$other" bash "$REPO_ROOT/install.sh" --cmd agmsg --terminal dots
+  [ "$status" -eq 0 ]
+  _muse_dir_is "$other/.agents/skills/agmsg" "$gone"
+  [ "$(_markers_of "$other/.agents/skills/agmsg")" = "dots,|dots," ]
+}
+
+# The record line for muse must not turn muse into a record-only host: its live signal still
+# detects it on a fresh install, and a record of muse that was DETECTED (not named) is corrected
+# when another host is live, as for any host with a live signal.
+@test "muse: a fresh install with its live signal detects and records it (the record line does not skip the live check)" {
+  run env HOME="$FAKE_HOME" JARVIS_HATCHLING_ID=1 bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 0 ]
+  grep -q "host: muse (detected, recorded now)" <<<"$output"
+  [ "$(head -n 1 "$SK/run/install-terminal")" = muse ]
+}
+
+@test "muse: a detected record of muse is corrected when another host is live; one named with --terminal is kept" {
+  run env HOME="$FAKE_HOME" JARVIS_HATCHLING_ID=1 bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 0 ]
+  [ "$(head -n 1 "$SK/run/install-terminal")" = muse ]
+  run env HOME="$FAKE_HOME" CLAUDE_CODE_REMOTE=1 bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  grep -q "host: claude-code-remote (detected; was recorded as muse, record updated)" <<<"$output"
+  [ "$(head -n 1 "$SK/run/install-terminal")" = claude-code-remote ]
+  local named="$BATS_TEST_TMPDIR/namedhome"
+  mkdir -p "$named"
+  run env HOME="$named" bash "$REPO_ROOT/install.sh" --cmd agmsg --terminal muse
+  [ "$status" -eq 0 ]
+  run env HOME="$named" CLAUDE_CODE_REMOTE=1 bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  grep -q "host: muse (named with --terminal, kept), also matched: claude-code-remote" <<<"$output"
+  [ "$(head -n 1 "$named/.agents/skills/agmsg/run/install-terminal")" = muse ]
+}
+
+@test "install --terminal dots: an update keeps the record; uninstall and a plain reinstall drop it; a reinstall with the flag records it again; a second install is its own" {
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg --terminal dots
+  [ "$status" -eq 0 ]
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  [ "$(head -n 1 "$SK/run/install-terminal")" = dots ]
+  [ "$(_markers_of "$SK")" = "dots,|dots," ]
+  # two copies on one computer: the second one carries no record unless it was installed with the flag
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd side
+  [ "$status" -eq 0 ]
+  [ ! -e "$FAKE_HOME/.agents/skills/side/run/install-terminal" ]
+  [ "$(_markers_of "$FAKE_HOME/.agents/skills/side")" = "|" ]
+  run env HOME="$FAKE_HOME" bash "$SK/uninstall.sh" --yes
+  [ "$status" -eq 0 ]
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 0 ]
+  [ ! -e "$SK/run/install-terminal" ]
+  [ "$(_markers_of "$SK")" = "|" ]
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg --terminal dots
+  [ "$status" -eq 0 ]
+  [ "$(_markers_of "$SK")" = "dots,|dots," ]
+}
+
+@test "install --terminal dots: another host's live signal in the same run does not replace the named record" {
+  run env HOME="$FAKE_HOME" CLAUDE_CODE_REMOTE=1 bash "$REPO_ROOT/install.sh" --cmd agmsg --terminal dots
+  [ "$status" -eq 0 ]
+  grep -q "host: dots (named with --terminal, kept), also matched: claude-code-remote" <<<"$output"
+  [ "$(head -n 1 "$SK/run/install-terminal")" = dots ]
+  run env HOME="$FAKE_HOME" CLAUDE_CODE_REMOTE=1 bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  [ "$(head -n 1 "$SK/run/install-terminal")" = dots ]
+}
+
+@test "install --update --terminal dots: an install with no record gets it from the update, and both marker readers say dots" {
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 0 ]
+  [ ! -e "$SK/run/install-terminal" ]
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg --update --terminal dots
+  [ "$status" -eq 0 ]
+  grep -q "recorded 'dots' as this install's terminal" <<<"$output"
+  [ "$(head -n 1 "$SK/run/install-terminal")" = dots ]
+  [ "$(_markers_of "$SK")" = "dots,|dots," ]
+}
+
+@test "install --update --terminal: a name that is not a host terminal driver is said, and the record is unchanged" {
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg --terminal dots
+  [ "$status" -eq 0 ]
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg --update --terminal tmux
+  [ "$status" -eq 0 ]
+  grep -q "could not record 'tmux'" <<<"$output"
+  [ "$(head -n 1 "$SK/run/install-terminal")" = dots ]
+}
+
+@test "install --terminal: a name that is not a host terminal driver is said and not recorded" {
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg --terminal nonesuch
+  [ "$status" -eq 0 ]
+  grep -q "could not record 'nonesuch'" <<<"$output"
+  [ ! -e "$SK/run/install-terminal" ]
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg --terminal tmux
+  grep -q "could not record 'tmux'" <<<"$output"
 }
 
 # #1387: reproduces the exact shape that leaked a real fake-node engine for
@@ -3537,6 +3995,29 @@ _backup_fns() {
   [ ! -e "$t/trash/b.sh" ]
 }
 
+# Root without the right to change owners (a container such as Muse's): an extract that
+# keeps the archive's owners fails for every file. This tar stands in for that: an extract
+# without o (take the runner's own owner) prints the error and fails, as the real one does.
+@test "agmsg_stage_overwrite_backups: extracts without restoring owners, so root without chown backs up quietly" {
+  local fns t="$BATS_TEST_TMPDIR/trees" bin="$BATS_TEST_TMPDIR/owner-bin" real
+  fns="$(_backup_fns)"
+  real="$(command -v tar)"
+  mkdir -p "$t/src/lib" "$t/dest/lib" "$t/trash" "$bin"
+  printf 'new a\n' > "$t/src/lib/a.sh"; printf 'old a\n' > "$t/dest/lib/a.sh"
+  printf 'new c\n' > "$t/src/c.sh"; printf 'old c\n' > "$t/dest/c.sh"
+  printf 'same\n' > "$t/src/b.sh"; printf 'same\n' > "$t/dest/b.sh"
+  printf '#!/bin/sh\ncase "$1" in\n  *x*o*|*o*x*) ;;\n  *x*) cat >/dev/null; echo "tar: lib/a.sh: Cannot change ownership to uid 501, gid 20: Operation not permitted" >&2; exit 2 ;;\nesac\nexec "%s" "$@"\n' "$real" > "$bin/tar"
+  chmod +x "$bin/tar"
+  run env PATH="$bin:$PATH" bash -c 'set -euo pipefail; agmsg_install_op_require() { return 0; }; . "$1"
+    AGMSG_TRASH_COUNT=0; agmsg_stage_overwrite_backups "$2/src" "$2/dest" "$2/trash" 2>"$2/stderr"; echo "count=$AGMSG_TRASH_COUNT"' _ "$fns" "$t"
+  [ "$status" -eq 0 ]
+  [ "$output" = "count=2" ]
+  [ ! -s "$t/stderr" ]
+  [ "$(cat "$t/trash/lib/a.sh")" = "old a" ]
+  [ "$(cat "$t/trash/c.sh")" = "old c" ]
+  [ ! -e "$t/trash/b.sh" ]
+}
+
 @test "uninstall: removes the Antigravity skill" {
   _restore_install --marker .gemini/config
   [ -d "$FAKE_HOME/.gemini/config/skills/agmsg" ]
@@ -3578,7 +4059,7 @@ _backup_fns() {
 # later run either.
 @test "install: bare --update preserves every renderable type's SKILL.md flavor (#846, #1449)" {
   local t dedicated expect
-  dedicated=" claude-code copilot opencode hermes grok-build antigravity "
+  dedicated=" claude-code copilot opencode hermes muse grok-build antigravity "
   while IFS= read -r t; do
     local cmd="agmsg-$t"
     expect="$t"
@@ -4552,9 +5033,18 @@ CYG
   [ "$status" -eq 0 ]
   local version
   version="$(cat "$REPO_ROOT/VERSION")"
-  grep -Fq "agmsg was updated to $version. This session still has the old skill loaded." <<< "$output"
+  # A prerelease has no CHANGELOG.md section, so its line names the GitHub release instead.
+  case "$version" in
+    *-*)
+      grep -Fq "agmsg was updated to $version, a prerelease. This session still has the old skill loaded." <<< "$output"
+      grep -Fq "https://github.com/fujibee/agmsg/releases/tag/v$version" <<< "$output"
+      ;;
+    *)
+      grep -Fq "agmsg was updated to $version. This session still has the old skill loaded." <<< "$output"
+      grep -Fq "read the $version section of \"$SK/CHANGELOG.md\"" <<< "$output"
+      ;;
+  esac
   grep -Fq "$SK/SKILL.md" <<< "$output"
-  grep -Fq "read the $version section of \"$SK/CHANGELOG.md\"" <<< "$output"
   cmp "$REPO_ROOT/CHANGELOG.md" "$SK/CHANGELOG.md"
   HOME="$FAKE_HOME" CODEX_HOME="$profile" run bash "$SK/scripts/inbox.sh" update-team alice
   [ "$status" -eq 0 ]
@@ -4756,6 +5246,216 @@ CYG
   grep -Fxq "  --cmd <name>    Select one installation under ~/.agents/skills" "$out"
 }
 
+# --- Muse skill (~/workspace/custom-skills/<name>/SKILL.md on a Muse VM) ---
+
+@test "install: no Muse skill on a machine without Muse's home markers, or when AGMSG_MUSE_SKILLS_DIR is missing" {
+  _restore_install
+  mkdir -p "$FAKE_HOME/workspace/custom-skills"
+  HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --update
+  [ ! -e "$FAKE_HOME/workspace/custom-skills/agmsg" ]
+  AGMSG_MUSE_SKILLS_DIR="$FAKE_HOME/missing" HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --update
+  [ ! -e "$FAKE_HOME/missing" ]
+  [ ! -e "$FAKE_HOME/workspace/custom-skills/agmsg" ]
+}
+
+@test "install: on a Muse VM the skill goes to ~/workspace/custom-skills, is refreshed, and uninstall removes it" {
+  _restore_install
+  local skill="$FAKE_HOME/workspace/custom-skills/agmsg/SKILL.md"
+  mkdir -p "$FAKE_HOME/side-chats"
+  HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --update
+  [ -f "$skill" ]
+  grep -q "whoami.sh \"\$(pwd)\" muse" "$skill"
+  grep -q "^name: agmsg" "$skill"
+  echo "tampered" > "$skill"
+  HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --update
+  refute grep -q "^tampered$" "$skill"
+  HOME="$FAKE_HOME" bash "$REPO_ROOT/uninstall.sh" --yes
+  [ ! -e "$skill" ]
+  [ -d "$FAKE_HOME/workspace/custom-skills" ]
+}
+
+@test "install: AGMSG_MUSE_SKILLS_DIR names the Muse skill directory when it exists" {
+  _restore_install
+  local dir="$FAKE_HOME/elsewhere"
+  mkdir -p "$dir"
+  AGMSG_MUSE_SKILLS_DIR="$dir" HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --update
+  [ -f "$dir/agmsg/SKILL.md" ]
+}
+
+@test "install --update on a host install from before the record existed writes it, and the update prints no destination warning" {
+  run env HOME="$FAKE_HOME" GROK_BOT_CLAIM_PRINCIPAL=principal-value bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 0 ]
+  run env HOME="$FAKE_HOME" GROK_BOT_CLAIM_PRINCIPAL=principal-value bash "$SK/scripts/join.sh" walk grokbot codex "$BATS_TEST_TMPDIR"
+  [ "$status" -eq 0 ]
+  rm -f "$SK/run/install-terminal"
+  run env HOME="$FAKE_HOME" GROK_BOT_CLAIM_PRINCIPAL=principal-value bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  [ "$(head -n 1 "$SK/run/install-terminal")" = grokbot ]
+  if grep -qi 'no destination' <<< "$output"; then return 1; fi
+}
+
+# Run a command with its stdout on a pty, the way a person at a terminal runs the installer.
+# No agent session marker reaches it (the suite itself may run under an agent).
+_in_pty() {
+  local clean=(env -u CLAUDECODE -u CLAUDE_CODE_SESSION_ID -u CODEX_THREAD_ID -u CODEX_SANDBOX -u GEMINI_CLI -u GROK_SESSION_ID)
+  # BSD script (macOS) takes the command as arguments; util-linux script takes it via -c.
+  if [ "$(uname -s)" != Linux ]; then
+    script -q /dev/null "${clean[@]}" "$@" </dev/null
+  else
+    script -qc "$(printf '%q ' "${clean[@]}" "$@")" /dev/null </dev/null
+  fi
+}
+
+# Like _in_pty, with <answer> typed at the terminal (the command-name prompt reads it).
+# The input stays open a few seconds: script passes an early end of input on to the
+# terminal, where it would reach the prompt before the answer does.
+_in_pty_typing() {
+  local answer="$1"; shift
+  local clean=(env -u CLAUDECODE -u CLAUDE_CODE_SESSION_ID -u CODEX_THREAD_ID -u CODEX_SANDBOX -u GEMINI_CLI -u GROK_SESSION_ID)
+  if [ "$(uname -s)" != Linux ]; then
+    { printf '%s\n' "$answer"; sleep 5; } | script -q /dev/null "${clean[@]}" "$@"
+  else
+    { printf '%s\n' "$answer"; sleep 5; } | script -qc "$(printf '%q ' "${clean[@]}" "$@")" /dev/null
+  fi
+}
+
+@test "install: at a terminal a first install asks no command name, installs as agmsg and says how to add a second one" {
+  case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) skip "no pty on this platform" ;; esac
+  run _in_pty env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh"
+  [ "$status" -eq 0 ]
+  [ "$(grep -c "Command name" <<<"$output")" -eq 0 ]
+  [ -f "$SK/.agmsg" ]
+  [ "$(grep -c "Installed as agmsg. For a second install next to it, run again with --cmd <name>." <<<"$output")" -eq 1 ]
+}
+
+@test "install: at a terminal the command-name question stays when an install is already here" {
+  case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) skip "no pty on this platform" ;; esac
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 0 ]
+  run _in_pty_typing agmsgtwo env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh"
+  [ "$status" -eq 0 ]
+  [ "$(grep -c "Command name \[agmsg\]:" <<<"$output")" -eq 1 ]
+  [ -f "$FAKE_HOME/.agents/skills/agmsgtwo/.agmsg" ]
+  [ "$(grep -c "For a second install next to it" <<<"$output")" -eq 0 ]
+}
+
+@test "install: the GitHub star line is never printed when stdout is not a terminal (an agent's shell), fresh or update" {
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 0 ]
+  refute grep -qi "star on github" <<<"$output"
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  refute grep -qi "star on github" <<<"$output"
+  [ ! -e "$SK/run/star-ask-shown" ]
+}
+
+@test "install: at a terminal a fresh install ends with the star line, and a later update does not repeat it" {
+  case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) skip "no pty on this platform" ;; esac
+  run _in_pty env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 0 ]
+  [ "$(grep -c "Enjoying agmsg? A star on GitHub helps: https://github.com/fujibee/agmsg" <<<"$output")" -eq 1 ]
+  [ -e "$SK/run/star-ask-shown" ]
+  run _in_pty env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  grep -q "Update complete" <<<"$output"
+  [ "$(grep -c "Enjoying agmsg" <<<"$output")" -eq 0 ]
+}
+
+@test "install --update: at a terminal the star line is shown once per install, then never again" {
+  case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) skip "no pty on this platform" ;; esac
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 0 ]
+  run _in_pty env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  [ "$(grep -c "Enjoying agmsg" <<<"$output")" -eq 1 ]
+  run _in_pty env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  grep -q "Update complete" <<<"$output"
+  [ "$(grep -c "Enjoying agmsg" <<<"$output")" -eq 0 ]
+}
+
+@test "install: on a pty inside an agent's session (its marker set) the star line is not printed and nothing is recorded" {
+  case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) skip "no pty on this platform" ;; esac
+  run _in_pty env HOME="$FAKE_HOME" CODEX_THREAD_ID=t-1 bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 0 ]
+  grep -q "Docs: https://agmsg.cc/" <<<"$output"
+  [ "$(grep -c "Enjoying agmsg" <<<"$output")" -eq 0 ]
+  [ ! -e "$SK/run/star-ask-shown" ]
+  run _in_pty env HOME="$FAKE_HOME" CLAUDECODE=1 bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  grep -q "Update complete" <<<"$output"
+  [ "$(grep -c "Enjoying agmsg" <<<"$output")" -eq 0 ]
+  [ ! -e "$SK/run/star-ask-shown" ]
+  run _in_pty env HOME="$FAKE_HOME" GEMINI_CLI=1 bash "$REPO_ROOT/install.sh" --cmd agmsg --update
+  [ "$status" -eq 0 ]
+  [ "$(grep -c "Enjoying agmsg" <<<"$output")" -eq 0 ]
+  [ ! -e "$SK/run/star-ask-shown" ]
+}
+
+@test "install --update with nothing installed installs instead of refusing" {
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --update
+  [ "$status" -eq 0 ]
+  grep -qF "Nothing installed yet: installing instead of updating." <<<"$output"
+  [ -f "$SK/.agmsg" ]
+  [ -x "$SK/scripts/send.sh" ]
+}
+
+@test "install --cmd <name> --update with nothing installed installs under that name" {
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg-x --update
+  [ "$status" -eq 0 ]
+  grep -qF "Nothing installed yet: installing instead of updating." <<<"$output"
+  [ -f "$FAKE_HOME/.agents/skills/agmsg-x/.agmsg" ]
+}
+
+@test "install --cmd <typo> --update while another install exists refuses and names the install there is" {
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 0 ]
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmgs --update
+  [ "$status" -eq 1 ]
+  grep -qF "Not installed: ~/.agents/skills/agmgs" <<<"$output"
+  grep -qF "installed here: agmsg (update it with --cmd agmsg --update)" <<<"$output"
+  [ ! -e "$FAKE_HOME/.agents/skills/agmgs" ]
+}
+
+# A PATH with no sqlite3, a root `id`, and an apt-get that "installs" sqlite3 (links the real one).
+_path_without_sqlite3() {
+  local dir="$BATS_TEST_TMPDIR/nosqlite" tool real
+  real="$(command -v sqlite3)"
+  mkdir -p "$dir"
+  # Every command on the real PATH except sqlite3 (and id/apt-get, stubbed below).
+  local d f
+  local IFS=:
+  for d in $PATH; do
+    [ -d "$d" ] || continue
+    for f in "$d"/*; do
+      tool="${f##*/}"
+      case "$tool" in sqlite3|id|apt-get) continue ;; esac
+      [ -x "$f" ] && [ ! -e "$dir/$tool" ] && ln -s "$f" "$dir/$tool" 2>/dev/null
+    done
+  done
+  unset IFS
+  printf '#!/bin/sh\n[ "$1" = -u ] && echo 0 && exit 0\nexec /usr/bin/id "$@"\n' > "$dir/id"
+  printf '#!/bin/sh\necho "apt-get $*" >> "%s/apt.log"\n[ "$1" = install ] && ln -sf "%s" "%s/sqlite3"\nexit 0\n' "$BATS_TEST_TMPDIR" "$real" "$dir" > "$dir/apt-get"
+  chmod +x "$dir/id" "$dir/apt-get"
+  printf '%s' "$dir"
+}
+
+@test "install on a Claude Code remote container with no sqlite3 installs it with apt-get instead of stopping" {
+  local p; p="$(_path_without_sqlite3)"
+  run env -i HOME="$FAKE_HOME" PATH="$p" CLAUDE_CODE_REMOTE=1 bash "$REPO_ROOT/install.sh" --cmd agmsg
+  grep -qF "sqlite3 is missing on this container: installing it with apt-get" <<<"$output"
+  refute grep -qF "sqlite3 is required but not found" <<<"$output"
+  grep -qF "apt-get install -y -qq sqlite3" "$BATS_TEST_TMPDIR/apt.log"
+}
+
+@test "install elsewhere with no sqlite3 still stops and names it, without apt-get" {
+  local p; p="$(_path_without_sqlite3)"
+  run env -i HOME="$FAKE_HOME" PATH="$p" bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 1 ]
+  grep -qF "sqlite3 is required but not found" <<<"$output"
+  [ ! -e "$BATS_TEST_TMPDIR/apt.log" ]
+}
+
 # --- the update's restart of the engines it found running (quiet when agmsgd runs them) ---
 
 _restart_engines_fixture() {   # <sync-mode> <shape>
@@ -4834,4 +5534,19 @@ EOF
   run bash -c 'source "$1"; agmsg_install_restart_running_engines "$2" ""' _ "$FNS" "$SKILL"
   grep -Fq "no sync engine was running before this update" <<<"$output"
   [ ! -s "$BATS_TEST_TMPDIR/calls" ]
+}
+
+# A fresh install has no agent running on an old skill, so the advice to close
+# and reopen agents and refresh their destination with actas is only for an
+# install over an existing one.
+@test "install: the restart advice is printed over an existing install, not on a fresh one" {
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 0 ]
+  grep -Fq "Next steps:" <<<"$output"
+  refute grep -Fq "close and reopen each running agent" <<<"$output"
+  refute grep -Fq "actas <existing-agent-name>" <<<"$output"
+
+  run env HOME="$FAKE_HOME" bash "$REPO_ROOT/install.sh" --cmd agmsg
+  [ "$status" -eq 0 ]
+  grep -Fq "close and reopen each running agent" <<<"$output"
 }

@@ -39,6 +39,9 @@ case "${5:-}" in
 esac
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+# On a Duet container, start agmsgd when it is turned on and not running (lib/duet-life.sh).
+# shellcheck source=lib/duet-life.sh
+. "$SCRIPT_DIR/lib/duet-life.sh" && agmsg_duet_life_support "${SCRIPT_DIR%/scripts}"
 SKILL_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"  # actas-lock.sh requires SKILL_DIR
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/lib/actas-lock.sh"
@@ -77,6 +80,12 @@ while IFS=$'\t' read -r team agent; do
   [ "$agent" = "$NAME" ] || continue
   TEAMS="${TEAMS:+$TEAMS$'\n'}$team"
 done < <("$SCRIPT_DIR/identities.sh" "$PROJECT" "$TYPE")
+
+# On a Duet container restored from a backup, the member is registered at the old
+# container's path: register it at this one and claim (lib/duet-life.sh).
+if [ -z "$TEAMS" ] && TEAMS="$(agmsg_duet_reregister "$SKILL_DIR" "$PROJECT" "$TYPE" "$NAME")"; then
+  :
+fi
 
 if [ -z "$TEAMS" ]; then
   echo "status=not_registered"

@@ -52,3 +52,20 @@ agmsg_sqlite_mem() {
     return 0
   fi
 }
+
+# Same as agmsg_sqlite_mem, but the statement is read from standard input
+# instead of being an argument. An argument is readable by every process on the
+# machine while the program runs; a statement that holds a secret (a data
+# address, a device code, a team config that names one) must not be. Usage:
+#   printf '%s\n' "$sql" | agmsg_sqlite_mem_stdin
+agmsg_sqlite_mem_stdin() {
+  [ -n "$_AGMSG_SQLITE_CRLF" ] || _agmsg_sqlite_crlf
+  if [ "$_AGMSG_SQLITE_CRLF" = 1 ]; then
+    sqlite3 :memory: | LC_ALL=C tr -d '\r'
+  else
+    local _agmsg_mem_rc=0
+    sqlite3 :memory: || _agmsg_mem_rc=$?
+    if [ "$_agmsg_mem_rc" -ne 0 ] && [ -o pipefail ]; then return "$_agmsg_mem_rc"; fi
+    return 0
+  fi
+}

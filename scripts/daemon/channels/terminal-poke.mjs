@@ -23,7 +23,7 @@ import {
   readUnreadSnapshot,
 } from "./codex-queue-store.mjs";
 import { listTerminalPokeRegistrations } from "./terminal-poke-store.mjs";
-import { hasVerifiedInputBox, pokeDeliveryEnabled, pokeNudgeText } from "./terminal-poke-types.mjs";
+import { hasVerifiedInputBox, isHookWoken, pokeDeliveryEnabled, pokeNudgeText } from "./terminal-poke-types.mjs";
 import { runTerminalNudge } from "./terminal-poke-io.mjs";
 
 const NUDGE_TIMEOUT_MS = 15_000;
@@ -141,6 +141,7 @@ export function createTerminalPokeChannel({
   listSeats = listTerminalPokeRegistrations,
   pokeDelivery = (type) => pokeDeliveryEnabled(installRoot, type),
   verifiedInputBox = (type) => hasVerifiedInputBox(installRoot, type),
+  hookWoken = (type) => isHookWoken(installRoot, type),
   nudgeText = (type, cmdName) => pokeNudgeText(installRoot, type, cmdName),
   readDriver = readStorageDriver,
   openStore = openMessageStore,
@@ -186,6 +187,10 @@ export function createTerminalPokeChannel({
     // own input_prompt_marker) is poke-eligible. Everything else is shown,
     // never silently skipped (§10 class D) -- but is never opened, never
     // reaches the message store, and never spawns the entry script.
+    if (hookWoken(type)) {
+      saveSeat(book, { seat: key, state: "unaddressable", reason: "hook_woken" });
+      return;
+    }
     if (!verifiedInputBox(type)) {
       saveSeat(book, { seat: key, state: "unaddressable", reason: `no_verified_input_box:${type}` });
       return;
