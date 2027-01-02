@@ -413,7 +413,14 @@ EOF
 if [ "$OUTPUT_MODE" = json ]; then
   printf '[\n'
 else
-  echo "Team: $TEAM"
+  # Text only, never --json: the shown name alongside the real one when
+  # they differ, same rule as send.sh's "Sent to" line.
+  agmsg_team_display_name "$TEAM"; _agmsg_team_shown="$_AGMSG_TEAM_ALIAS_RESULT"
+  if [ "$_agmsg_team_shown" != "$TEAM" ]; then
+    echo "Team: $TEAM (called $_agmsg_team_shown)"
+  else
+    echo "Team: $TEAM"
+  fi
   echo ""
 fi
 

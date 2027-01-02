@@ -32,6 +32,27 @@ write_alias() {   # <shown-name> [team-id]
   [[ "$output" == *"hello under the shown name"* ]]
 }
 
+@test "send's text 'Sent to ... in team' line names the shown name too, text only, never in --json" {
+  bash "$SCRIPTS/join.sh" my-team bob claude-code "$BATS_TEST_TMPDIR/p2" >/dev/null
+  write_alias agmsg
+  run bash "$SCRIPTS/send.sh" my-team alice bob "text form names the shown name"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Sent to bob in team my-team (called agmsg)"* ]]
+  run bash -c 'bash "$1/send.sh" my-team alice bob "json form stays real name only" --json 2>/dev/null' _ "$SCRIPTS"
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"agmsg"* ]]
+}
+
+@test "team.sh's 'Team:' header names the shown name too, text only, never in --json" {
+  write_alias agmsg
+  run bash "$SCRIPTS/team.sh" my-team
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Team: my-team (called agmsg)"* ]]
+  run bash "$SCRIPTS/team.sh" my-team --json
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"agmsg"* ]]
+}
+
 @test "whoami keeps teams= as the folder name always, and adds one note line when a second name is in effect" {
   run bash "$SCRIPTS/whoami.sh" "$BATS_TEST_TMPDIR/p" claude-code
   [ "$status" -eq 0 ]

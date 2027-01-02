@@ -100,6 +100,16 @@ source "$SCRIPT_DIR/lib/storage.sh"
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/lib/team-alias.sh"
 agmsg_team_resolve_alias_to_dir "$TEAM"; TEAM="$_AGMSG_TEAM_ALIAS_RESULT"
+# Text only, never --json: the one place a human reads "Sent to ... in team
+# X" gets the shown name alongside the real one when they differ; a program
+# reading this line (there is none known to -- this was checked before
+# adding it) would see the real name first either way.
+agmsg_team_display_name "$TEAM"; _agmsg_team_shown="$_AGMSG_TEAM_ALIAS_RESULT"
+if [ "$_agmsg_team_shown" != "$TEAM" ]; then
+  _agmsg_team_said="$TEAM (called $_agmsg_team_shown)"
+else
+  _agmsg_team_said="$TEAM"
+fi
 # storage-full-notice.sh is sourced lazily, only once a refusal record's own
 # path tests present with a bare [ -f ] -- see the call sites below.
 # shellcheck disable=SC1091
@@ -254,7 +264,7 @@ if declare -F agmsg_team_syncs_on_demand >/dev/null 2>&1 && agmsg_team_syncs_on_
     case "$_agmsg_acked" in yes|no) ;; *) _agmsg_acked=failed ;; esac
   fi
   if [ "$_agmsg_acked" = yes ] || { [ "$_agmsg_acked" = none ] && [ "$_agmsg_round_ok" -eq 0 ]; }; then
-    echo "Sent to $TO in team $TEAM (on the server)" >&"$_O"
+    echo "Sent to $TO in team $_agmsg_team_said (on the server)" >&"$_O"
     _agmsg_json_on=true
   elif [ "$_agmsg_acked" = failed ]; then
     echo "Stored for $TO in team $TEAM: whether the server has it is unknown (this machine's record of it could not be read). Check history before sending it again." >&"$_O"
@@ -336,7 +346,7 @@ else
       echo "Stored for $TO in team $TEAM: The storage of this account is full. This message is saved on this computer, not sent yet. It goes out by itself when space frees up." >&"$_O"
     fi
   else
-    echo "Sent to $TO in team $TEAM" >&"$_O"
+    echo "Sent to $TO in team $_agmsg_team_said" >&"$_O"
   fi
 fi
 
