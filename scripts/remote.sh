@@ -5942,7 +5942,7 @@ cmd_connect() {
   [ -z "${_REMOTE_AGMSGD_NOT_STARTED:-}" ] || engine_note=" It is not syncing yet: agmsgd could not be started (the reason is on stderr)."
   [ -z "$fetch_note" ] || engine_note="$fetch_note"
   echo "Connected: team '$team'$server_side ($connection_security).$engine_note"
-  if _remote_mode_is_agmsgd && [ -f "$CONNECTION_ROOT/run/sync-supervisor/$team.hold" ]; then
+  if _remote_mode_is_agmsgd && [ -f "$CONNECTION_ROOT/run/sync-supervisor/$team.hold" ] && [ ! -f "$CONNECTION_ROOT/run/connect-into/$team.json" ]; then
     echo "agmsgd is holding sync for '$team' (it was stopped on request); run: remote.sh sync start $team"
   fi
   agmsg_note_jq "$team"
@@ -6000,21 +6000,28 @@ _ci_dir() { printf '%s' "$CONNECTION_ROOT/run/connect-into"; }
 _CI_GUARD=""
 # One run per team at a time: a second one says so and changes nothing. A guard whose process is gone is taken over.
 _ci_guard_take() {   # <team>
-  local g pid
+  local g pid try=0
   mkdir -p "$(_ci_dir)" && chmod 700 "$(_ci_dir)" 2>/dev/null || true
   g="$(_ci_dir)/$1.guard"
-  if ! mkdir "$g" 2>/dev/null; then
-    pid=""; IFS= read -r pid < "$g/pid" 2>/dev/null || true
-    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-      echo "agmsg: another run of connect --into is at work on team '$1' (process $pid). Nothing was changed." >&2
-      _ci_say refused running 1
-    fi
-    rm -f "$g/pid"; rmdir "$g" 2>/dev/null; mkdir "$g" 2>/dev/null || { echo "agmsg: another run of connect --into is at work on team '$1'. Nothing was changed." >&2; _ci_say refused running 1; }
-  fi
-  printf '%s\n' "$$" > "$g/pid"
-  _CI_GUARD="$g"
+  # Taking the guard is ONE step: a symbolic link named for the guard whose target is the pid. It exists with
+  # its pid or not at all, so a second run never meets a guard that is taken but not yet labelled.
+  while [ "$try" -lt 3 ]; do
+    try=$((try + 1))
+    if ln -s "$$" "$g" 2>/dev/null; then _CI_GUARD="$g"; return 0; fi
+    pid="$(readlink "$g" 2>/dev/null || true)"
+    case "$pid" in ''|*[!0-9]*) ;; *)
+      if kill -0 "$pid" 2>/dev/null; then
+        echo "agmsg: another run of connect --into is at work on team '$1' (process $pid). Nothing was changed." >&2
+        _ci_say refused running 1
+      fi ;;
+    esac
+    # a guard whose process is gone (or that is not a guard) is removed only while it still names that pid
+    if [ "$(readlink "$g" 2>/dev/null || true)" = "$pid" ]; then rm -f "$g"; fi
+  done
+  echo "agmsg: another run of connect --into is at work on team '$1'. Nothing was changed." >&2
+  _ci_say refused running 1
 }
-_ci_guard_drop() { [ -z "$_CI_GUARD" ] || { rm -f "$_CI_GUARD/pid"; rmdir "$_CI_GUARD" 2>/dev/null; _CI_GUARD=""; }; }
+_ci_guard_drop() { [ -z "$_CI_GUARD" ] || { [ "$(readlink "$_CI_GUARD" 2>/dev/null || true)" != "$$" ] || rm -f "$_CI_GUARD"; _CI_GUARD=""; }; }
 _ci_record() { printf '%s/%s.json' "$(_ci_dir)" "$1"; }
 
 # _ci_cloud_names -> a JSON array with the member names of the CLOUD team (read now; [] when it cannot be read)
@@ -6070,6 +6077,7 @@ _ci_stage_rank() {
 # a running seat keeps the old name for its whole life and still finds its claim.
 _ci_claim_links() {   # <old> <new>
   local f base
+  [ -n "$1" ] || return 0   # a team that had no id has no claim files named for one
   [ -d "$CONNECTION_ROOT/run" ] || return 0
   for f in "$CONNECTION_ROOT/run"/*"$1"__*; do
     [ -e "$f" ] || continue
@@ -6132,14 +6140,14 @@ _ci_set_id_and_clear() {   # <cfg> <team> <new_id>
   return "$rc"
 }
 
-# _ci_swap <team> <cfg> <into> <endpoint> <device_origin> <pos>
+# _ci_swap <team> <cfg> <into> <endpoint> <device_origin> <pos> <old_id>
 # The ONE write: the new id, the binding and (already out of it) the old key, in a single replacement of
 # config.json. It is built from the configuration AS IT IS at that moment (a seat that joined after a cut is
 # still there), the registration is adopted into that copy, and the push start for the new pair is stored
 # before the copy goes in. The copy replaces config.json only if the configuration did not change while it was
 # built; otherwise it is built again (up to four times). Already swapped: nothing to do.
 _ci_swap() {
-  local team="$1" cfg="$2" into="$3" endpoint="$4" device_origin="$5" pos="$6" try=0 cand snap cesc
+  local team="$1" cfg="$2" into="$3" endpoint="$4" device_origin="$5" pos="$6" old_id="$7" try=0 cand snap cesc cur
   cand="$cfg.into.$$"; snap="$cfg.into-snap.$$"
   while [ "$try" -lt 4 ]; do
     try=$((try + 1))
@@ -6148,6 +6156,13 @@ _ci_swap() {
       rm -f "$cand" "$snap"; return 0
     fi
     cp -p "$cfg" "$snap" || { rm -f "$cand" "$snap"; echo "agmsg: the team's configuration could not be read; run the same line again." >&2; return 1; }
+    # the live team must be the one this run started with (its old id); anything else is a team made anew
+    cur="$(_remote_read_config_field "$snap" '$.team_id')"; case "$cur" in null) cur="" ;; esac
+    if [ "$cur" != "$old_id" ]; then
+      rm -f "$cand" "$snap"
+      echo "agmsg: team '$team' is not the team this connect started with (its id changed). Nothing more was done and the record was left as it is." >&2
+      return 2
+    fi
     cesc="$(LC_ALL=C sed "s/'/''/g" "$snap")"
     _remote_sql "SELECT json_set(json_remove('$cesc','\$.remote_key','\$.remote_binding'),'\$.team_id','$(_agmsg_sqlesc "$into")');" > "$cand" \
       && [ -s "$cand" ] || { rm -f "$cand" "$snap"; echo "agmsg: could not prepare the new configuration; run the same line again." >&2; return 1; }
@@ -6162,7 +6177,9 @@ _ci_swap() {
     fi
     agmsg_lock_acquire "$TEAMS_DIR/$team" || { rm -f "$cand" "$snap"; return 1; }
     if cmp -s "$cfg" "$snap"; then
-      mv -f "$cand" "$cfg"; local mv_rc=$?
+      # the claim links again, inside the lock, just before the replacement: a seat that came after the first links gets one
+      _ci_claim_links "$old_id" "$into" || { agmsg_lock_release; rm -f "$cand" "$snap"; echo "agmsg: the seats' claim files could not be linked; run the same line again." >&2; return 1; }
+      local mv_rc=0; mv -f "$cand" "$cfg" || mv_rc=$?
       agmsg_lock_release
       rm -f "$snap"
       [ "$mv_rc" -eq 0 ] || { echo "agmsg: the configuration could not be replaced; run the same line again." >&2; return 1; }
@@ -6331,7 +6348,16 @@ cmd_connect_into() {
   # --- stages: each one is written to the record before the next begins -------------------
   # Before the server route is asked nothing of the team changes: only the record, the backup (copies)
   # and the private key folder exist. The route is the point of no return; after it only forward.
-  local rank; rank="$(_ci_stage_rank "$stage")"
+  local rank swap_rc; rank="$(_ci_stage_rank "$stage")"
+  # a run that goes on from a record: the live team must still be the old one, or exactly the finished destination
+  if [ "$rank" -ge 1 ] && [ "$rank" -lt 6 ]; then
+    local live_id live_rid; live_id="$(_remote_read_config_field "$cfg" '$.team_id')"; case "$live_id" in null) live_id="" ;; esac
+    live_rid="$(_remote_read_config_field "$cfg" '$.remote_binding.remote_team_id')"
+    if [ "$live_id" != "$old_id" ] && { [ "$live_id" != "$into" ] || [ "$live_rid" != "$into" ]; }; then
+      echo "agmsg: team '$team' is not the team this connect started with (its id is not the one recorded). Nothing was done and the record was left as it is." >&2
+      _ci_say refused cut 1
+    fi
+  fi
   _ci_mark() { _ci_write_record "$rec" "$1" "$old_id" "$into" "$pos" "$bdir" "$endpoint" "$device_origin" "$sync_kind" || { echo "agmsg: could not update the record of this connect ($rec)." >&2; _ci_say resumable cut 3; }; stage="$1"; }
   trap '' PIPE
   if [ "$rank" -lt 2 ]; then
@@ -6373,14 +6399,17 @@ cmd_connect_into() {
     mkdir -p "$CONNECTION_ROOT/run/sync-supervisor" && : > "$CONNECTION_ROOT/run/sync-supervisor/$team.hold" \
       || { echo "agmsg: could not put the team's sync on hold; run the same line again." >&2; _ci_say resumable cut 3; }
     agmsg_lock_acquire "$TEAMS_DIR/$team" || { echo "agmsg: could not take the team's lock; run the same line again." >&2; _ci_say resumable cut 3; }
-    _ci_claim_links "$old_id" "$into"; local cl_rc=$?
+    local cl_rc=0; _ci_claim_links "$old_id" "$into" || cl_rc=$?
     agmsg_lock_release
     [ "$cl_rc" -eq 0 ] || { echo "agmsg: the seats' claim files could not be linked; run the same line again." >&2; _ci_say resumable cut 3; }
     bash "$SCRIPT_DIR/internal/migrate-team-store.sh" "$team" \
       || { echo "agmsg: the store move failed; run the same line again." >&2; _ci_say resumable cut 3; }
     # Records of an OLD key in the roster journal are taken out of it (into the backup).
-    "$(agmsg_resolve_node)" "$SCRIPT_DIR/internal/connect-into-journal.mjs" aside "$TEAMS_DIR/$team" "$bdir/roster-key-records.jsonl" >/dev/null \
-      || { echo "agmsg: the old key records could not be taken out of the roster journal; nothing was sent. Run the same line again." >&2; _ci_say resumable cut 3; }
+    agmsg_lock_acquire "$TEAMS_DIR/$team" || { echo "agmsg: could not take the team's lock; run the same line again." >&2; _ci_say resumable cut 3; }
+    local jr_rc=0
+    "$(agmsg_resolve_node)" "$SCRIPT_DIR/internal/connect-into-journal.mjs" aside "$TEAMS_DIR/$team" "$bdir/roster-key-records.jsonl" >/dev/null || jr_rc=$?
+    agmsg_lock_release
+    [ "$jr_rc" -eq 0 ] || { echo "agmsg: the old key records could not be taken out of the roster journal; nothing was sent. Run the same line again." >&2; _ci_say resumable cut 3; }
     if [ "$sync_kind" = fetch ]; then
       _remote_team_switch_mode "$team" fetch connected \
         || { echo "agmsg: the sync mode could not be set; run the same line again." >&2; _ci_say resumable cut 3; }
@@ -6388,7 +6417,9 @@ cmd_connect_into() {
     _ci_mark prepared
   fi
   if [ "$rank" -lt 5 ]; then
-    _ci_swap "$team" "$cfg" "$into" "$endpoint" "$device_origin" "$pos" || _ci_say resumable cut 3
+    swap_rc=0; _ci_swap "$team" "$cfg" "$into" "$endpoint" "$device_origin" "$pos" "$old_id" || swap_rc=$?
+    [ "$swap_rc" -ne 2 ] || _ci_say refused cut 1
+    [ "$swap_rc" -eq 0 ] || _ci_say resumable cut 3
     _ci_put_aside "$team" "$bdir"
     _ci_mark bound
   fi
@@ -7743,6 +7774,10 @@ _remote_standalone_resume() {   # <previous mode>
     disconnected_at="$(_remote_read_config_field "$cfg" '$.remote_binding.disconnected_at')"
     if [ -z "$connected_at" ] || [ "$connected_at" = "null" ]; then continue; fi
     if [ -n "$disconnected_at" ] && [ "$disconnected_at" != "null" ]; then continue; fi
+    if [ -f "$CONNECTION_ROOT/run/connect-into/$team.json" ]; then
+      echo "  ~ $team: not finished (connecting it into a cloud team was cut); run the same connect --into line again"
+      continue
+    fi
     if [ -f "$CONNECTION_ROOT/run/sync-supervisor/$team.hold" ]; then
       echo "  ~ $team: stopped on request; start it with: remote.sh sync start $team"
       continue
@@ -7861,7 +7896,15 @@ _remote_agmsgd_route() {
   return 1
 }
 
+# true (and says so) when a connect --into of this team is not finished: a sync start or restart must not take the hold away
+_ci_unfinished() {   # <team>
+  [ -f "$CONNECTION_ROOT/run/connect-into/$1.json" ] || return 1
+  echo "agmsg: team '$1' is not finished: connecting it into a cloud team was cut. Run the same line again (remote.sh connect --into-status names it). Nothing was started." >&2
+  return 0
+}
+
 cmd_sync_start() {
+  if [ -n "${1:-}" ] && agmsg_validate_team_name "$1" >/dev/null 2>&1 && _ci_unfinished "$1"; then return 1; fi
   [ -z "${1:-}" ] || agmsg_note_jq "$1"
   if [ -n "${1:-}" ] && [ "$(_remote_team_sync_mode "$1")" = fetch ] && agmsg_validate_team_name "$1"; then
     _remote_fetch_team_note "$1"; return 0
@@ -8124,6 +8167,7 @@ cmd_sync_start() {
 # supervisor, not this command. A team with no engine running is simply
 # started, same as `sync start` would do.
 cmd_sync_restart() {
+  if [ -n "${1:-}" ] && agmsg_validate_team_name "$1" >/dev/null 2>&1 && _ci_unfinished "$1"; then return 1; fi
   if [ -n "${1:-}" ] && [ "$(_remote_team_sync_mode "$1")" = fetch ] && agmsg_validate_team_name "$1"; then
     _remote_fetch_team_note "$1"; return 0
   fi

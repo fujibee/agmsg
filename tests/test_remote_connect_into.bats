@@ -190,8 +190,8 @@ pushed_count() { curl -sS "$ENDPOINT/_test/pushed" | jq -r '.messages | length';
   before="$(cat "$(cfg_of mine)")"
   sleep 300 &
   holder=$!
-  mkdir -p "$TEST_SKILL_DIR/run/connect-into/mine.guard"
-  printf '%s\n' "$holder" > "$TEST_SKILL_DIR/run/connect-into/mine.guard/pid"
+  mkdir -p "$TEST_SKILL_DIR/run/connect-into"
+  ln -s "$holder" "$TEST_SKILL_DIR/run/connect-into/mine.guard"
   run bash "$SCRIPTS/remote.sh" connect --into "$CLOUD_ID" --endpoint "$ENDPOINT" --json mine
   kill "$holder" 2>/dev/null || true
   [ "$status" -eq 1 ]
@@ -381,5 +381,68 @@ pushed_count() { curl -sS "$ENDPOINT/_test/pushed" | jq -r '.messages | length';
   [ "$status" -eq 0 ]
   [ "$(jq -c '.remote_binding | del(.binding_revision)' "$(cfg_of mine)")" = "$(printf '%s' "$binding_before" | jq -c 'del(.binding_revision)')" ]
   [ "$(jq -r '.team_id' "$(cfg_of mine)")" = "$CLOUD_ID" ]
+  stop_engine mine
+}
+
+@test "connect --into: an explicit sync start in the gap starts nothing and keeps the hold" {
+  skip_if_no_age
+  make_cloud_team MOCK_FAIL_AFTER="/v1/keys/bundle:2:500:1"
+  make_local_team
+  run bash "$SCRIPTS/remote.sh" connect --into "$CLOUD_ID" --endpoint "$ENDPOINT" --json mine
+  [ "$status" -eq 3 ]
+  run bash "$SCRIPTS/remote.sh" sync start mine
+  [ "$status" -ne 0 ]
+  has "$output" "not finished"
+  run bash "$SCRIPTS/remote.sh" sync restart mine
+  [ "$status" -ne 0 ]
+  [ -f "$TEST_SKILL_DIR/run/sync-supervisor/mine.hold" ]
+  [ ! -f "$TEST_SKILL_DIR/run/remote-sync.mine.pid" ]
+  [ "$(curl -sS "$ENDPOINT/_test/pushed" | jq -r '.messages | length')" = 0 ]
+  run bash "$SCRIPTS/remote.sh" connect --into "$CLOUD_ID" --endpoint "$ENDPOINT" --json mine
+  [ "$status" -eq 0 ]
+  stop_engine mine
+}
+
+@test "connect --into: a record is not followed onto a team made anew under the same name" {
+  skip_if_no_age
+  make_cloud_team MOCK_FAIL_AFTER="/v1/capabilities:2:500:1"
+  make_local_team
+  run bash "$SCRIPTS/remote.sh" connect --into "$CLOUD_ID" --endpoint "$ENDPOINT" --json mine
+  [ "$status" -eq 3 ]
+  rm -rf "$TEST_SKILL_DIR/teams/mine"
+  bash "$SCRIPTS/join.sh" mine erin claude-code /tmp/project-e
+  fresh_id="$(jq -r '.team_id' "$(cfg_of mine)")"
+  rec_before="$(cat "$TEST_SKILL_DIR/run/connect-into/mine.json")"
+  run bash "$SCRIPTS/remote.sh" connect --into "$CLOUD_ID" --endpoint "$ENDPOINT" --json mine
+  [ "$status" -eq 1 ]
+  [ "$(jq -r '.team_id' "$(cfg_of mine)")" = "$fresh_id" ]
+  [ "$(cat "$TEST_SKILL_DIR/run/connect-into/mine.json")" = "$rec_before" ]
+}
+
+@test "connect --into: a seat's claim file made after the first links gets its new name before the rename" {
+  skip_if_no_age
+  make_cloud_team MOCK_FAIL_AFTER="/v1/capabilities:2:500:1"
+  make_local_team
+  run bash "$SCRIPTS/remote.sh" connect --into "$CLOUD_ID" --endpoint "$ENDPOINT" --json mine
+  [ "$status" -eq 3 ]
+  mkdir -p "$TEST_SKILL_DIR/run"
+  printf 'x\n' > "$TEST_SKILL_DIR/run/actas.${OLD_ID}__late.session"
+  run bash "$SCRIPTS/remote.sh" connect --into "$CLOUD_ID" --endpoint "$ENDPOINT" --json mine
+  [ "$status" -eq 0 ]
+  [ -f "$TEST_SKILL_DIR/run/actas.${OLD_ID}__late.session" ]
+  [ -f "$TEST_SKILL_DIR/run/actas.${CLOUD_ID}__late.session" ]
+  stop_engine mine
+}
+
+@test "connect --into: the old key records are taken out of the journal under the team lock (a line appended by a seat in between is kept)" {
+  skip_if_no_age
+  make_cloud_team
+  make_local_team
+  printf '%s\n' '{"type":"key_rotated","id":"018f3f7e-9999-7000-8000-000000000002","epoch":"7","key_id":"oldkey2","fingerprint":"1111111111111111111111111111111111111111111111111111111111111111"}' >> "$TEST_SKILL_DIR/teams/mine/roster.jsonl"
+  bash "$SCRIPTS/join.sh" mine frank claude-code /tmp/project-f
+  run bash "$SCRIPTS/remote.sh" connect --into "$CLOUD_ID" --endpoint "$ENDPOINT" --json mine
+  [ "$status" -eq 0 ]
+  lacks "$(cat "$TEST_SKILL_DIR/teams/mine/roster.jsonl")" "key_rotated"
+  has "$(cat "$TEST_SKILL_DIR/teams/mine/roster.jsonl")" "frank"
   stop_engine mine
 }
