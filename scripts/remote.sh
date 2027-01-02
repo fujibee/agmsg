@@ -5978,7 +5978,6 @@ cmd_connect() {
 #
 # remote.sh connect --into <cloud-team-id> [--json] [--check] [--endpoint <url>] [--device-endpoint <url>]
 #                   [--sync fetch|engine] [--machine-name <name>] <local-team>
-# remote.sh connect --into-undo <local-team>
 #
 # Connects a LOCAL team into a team that already exists on the server: the local team takes that
 # team's id and key, keeps its members and its history (older messages are never sent), and the
@@ -5991,7 +5990,7 @@ cmd_connect() {
 # -> registration adopted -> store moved -> push starts after the position taken -> key installed
 # (the engine starts there) -> record removed.
 
-_CI_USAGE='remote.sh connect --into <cloud-team-id> [--json] [--check] --endpoint <url> [--device-endpoint <url>] [--sync fetch|engine] [--machine-name <name>] <local-team>  |  remote.sh connect --into-undo <local-team>'
+_CI_USAGE='remote.sh connect --into <cloud-team-id> [--json] [--check] --endpoint <url> [--device-endpoint <url>] [--sync fetch|engine] [--machine-name <name>] <local-team>'
 _CI_JSON=0
 _CI_TEAM=""
 _CI_CLOUD_ID=""
@@ -6049,27 +6048,43 @@ _ci_claim_links() {   # <old> <new>
 
 # The old key, binding and stored sync settings go into the backup folder (mode 700). The config
 # itself is copied whole first, so the way back is one file.
-_ci_backup() {   # <team> <cfg> <backup_dir>
-  local team="$1" cfg="$2" bdir="$3" kd f ids id base
+_ci_backup() {   # <team> <cfg> <backup_dir>: COPIES only; nothing of the team moves before the server route
+  local team="$1" cfg="$2" bdir="$3" kd f base sid rid
   mkdir -p "$bdir/keys" && chmod 700 "$bdir" "$bdir/keys" || return 1
   [ -f "$bdir/config.json" ] || { cp -p "$cfg" "$bdir/config.json" && chmod 600 "$bdir/config.json"; } || return 1
   kd="$CONNECTION_ROOT/run/remote-credentials/$team/keys"
   if [ -d "$kd" ]; then
     for f in "$kd"/*.key; do
       [ -e "$f" ] || continue
-      base="${f##*/}"; mv -f "$f" "$bdir/keys/$base" || return 1
+      base="${f##*/}"; cp -p "$f" "$bdir/keys/$base" && chmod 600 "$bdir/keys/$base" || return 1
     done
   fi
   f="$CONNECTION_ROOT/db/remote-sync/$team.json"
-  [ ! -f "$f" ] || mv -f "$f" "$bdir/keys/stored-sync-config.json" || return 1
-  # the old trust record (by server and remote team id), when the old binding names both
-  local sid rid
+  [ ! -f "$f" ] || { cp -p "$f" "$bdir/keys/stored-sync-config.json" && chmod 600 "$bdir/keys/stored-sync-config.json"; } || return 1
   sid="$(_remote_read_config_field "$bdir/config.json" '$.remote_binding.server_instance_id')"
   rid="$(_remote_read_config_field "$bdir/config.json" '$.remote_binding.remote_team_id')"
   if [ -n "$sid" ] && [ "$sid" != null ] && [ -n "$rid" ] && [ "$rid" != null ]; then
     f="$CONNECTION_ROOT/run/remote-trust/age-v1-$sid-$rid-v1.json"
-    [ ! -f "$f" ] || mv -f "$f" "$bdir/keys/trust-$sid-$rid.json" || return 1
+    [ ! -f "$f" ] || { cp -p "$f" "$bdir/keys/trust-$sid-$rid.json" && chmod 600 "$bdir/keys/trust-$sid-$rid.json"; } || return 1
   fi
+  return 0
+}
+
+# After the new configuration is in place: the old key's files, stored sync settings and trust record
+# leave their places (the copies in the backup stay). Safe to repeat.
+_ci_put_aside() {   # <team> <bdir>
+  local team="$1" bdir="$2" f base sid rid
+  for f in "$bdir/keys"/*.key; do
+    [ -e "$f" ] || continue
+    base="${f##*/}"; rm -f "$CONNECTION_ROOT/run/remote-credentials/$team/keys/$base"
+  done
+  [ ! -f "$bdir/keys/stored-sync-config.json" ] || rm -f "$CONNECTION_ROOT/db/remote-sync/$team.json"
+  for f in "$bdir/keys"/trust-*.json; do
+    [ -e "$f" ] || continue
+    base="${f##*/}"; base="${base#trust-}"; base="${base%.json}"
+    sid="${base%%-*}"
+    rm -f "$CONNECTION_ROOT/run/remote-trust/age-v1-$base-v1.json"
+  done
   return 0
 }
 
@@ -6085,13 +6100,12 @@ _ci_set_id_and_clear() {   # <cfg> <team> <new_id>
 }
 
 cmd_connect_into() {
-  local into="" undo=0 status_only=0 check=0 endpoint="" device_endpoint_arg="" sync_kind="" team="" positional=()
+  local into="" status_only=0 check=0 endpoint="" device_endpoint_arg="" sync_kind="" team="" positional=()
   REMOTE_DEVICE_RESUME_ORG=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --into) into="${2:?--into requires a team id}"; shift 2 ;;
       --into=*) into="${1#--into=}"; shift ;;
-      --into-undo) undo=1; shift ;;
       --into-status) status_only=1; shift ;;
       --json) _CI_JSON=1; shift ;;
       --check) check=1; shift ;;
@@ -6119,8 +6133,6 @@ cmd_connect_into() {
   [ -f "$cfg" ] || { echo "agmsg: team '$team' is not a local team" >&2; exit 2; }
 
   if [ "$status_only" -eq 1 ]; then _ci_status; return; fi
-  if [ "$undo" -eq 1 ]; then _ci_undo "$team" "$cfg" "$rec"; return; fi
-
   [ -n "$sync_kind" ] || sync_kind="$(_remote_default_sync_kind)"
   case "$sync_kind" in engine|fetch) ;; *) echo "agmsg: --sync takes fetch or engine; nothing was changed" >&2; exit 2 ;; esac
   case "$into" in
@@ -6143,7 +6155,7 @@ cmd_connect_into() {
       _ci_refuse cut "the record of an unfinished connect ($rec) cannot be read; it was left as it is."
     fi
     if [ "$(_ci_rec_field "$rec" new_id)" != "$into" ]; then
-      echo "agmsg: an unfinished connect of team '$team' into another team ($(_ci_rec_field "$rec" new_id)) is recorded; run that one again, or: remote.sh connect --into-undo $(agmsg_shq "$team")" >&2
+      echo "agmsg: an unfinished connect of team '$team' into another team ($(_ci_rec_field "$rec" new_id)) is recorded; run that one again (the id is in the JSON line)." >&2
       _CI_CLOUD_ID="$(_ci_rec_field "$rec" new_id)"
       _ci_say resumable cut 3
     fi
@@ -6227,36 +6239,42 @@ cmd_connect_into() {
   fi
 
   # --- stages: each one is written to the record before the next begins -------------------
+  # Before the server route is asked nothing of the team changes: only the record, the backup (copies)
+  # and the private key folder exist. The route is the point of no return; after it only forward.
   local rank; rank="$(_ci_stage_rank "$stage")"
   _ci_mark() { _ci_write_record "$rec" "$1" "$old_id" "$into" "$pos" "$bdir" "$endpoint" "$device_origin" "$sync_kind" || { echo "agmsg: could not update the record of this connect ($rec)." >&2; _ci_say resumable cut 3; }; stage="$1"; }
   trap '' PIPE
   if [ "$rank" -lt 2 ]; then
-    _ci_backup "$team" "$cfg" "$bdir" || { echo "agmsg: the backup failed; run the same line again." >&2; _ci_say resumable cut 3; }
-    # the seats' lock files exist under both names before the config names the new id
-    _ci_claim_links "$old_id" "$into" || { echo "agmsg: the seats' claim files could not be linked; run the same line again." >&2; _ci_say resumable cut 3; }
+    _ci_backup "$team" "$cfg" "$bdir" || { echo "agmsg: the backup failed; nothing of the team changed." >&2; rm -f "$rec"; _ci_say refused cut 1; }
     _ci_mark backed_up
   fi
   if [ "$rank" -lt 3 ]; then
     # The server's one conditional route: take the fresh first team for this computer under this name.
-    # Idempotent on the server (the same call again answers good), so a cut here is safe to repeat.
-    # A server without the route (404/405) is an older one: the name on the account stays as it is.
+    # Asked again after a cut it answers the same good answer (same computer, same id, same name).
     local ab ar ah acode
     ab="$(mktemp "${TMPDIR:-/tmp}/agmsg-ci-adopt.XXXXXX")"; ar="$(mktemp "${TMPDIR:-/tmp}/agmsg-ci-adopt-r.XXXXXX")"; ah="$(mktemp "${TMPDIR:-/tmp}/agmsg-ci-adopt-h.XXXXXX")"
     _remote_sql "SELECT json_object('expected_name','my-team','new_name','$(_agmsg_sqlesc "$team")');" > "$ab"
     acode="$(_remote_http_post_json_retrying "$device_origin/v1/edge/teams/$into/adopt-name" "$ab" "$ar" "$ah" "$into")" || acode="000"
     case "$acode" in
       200) ;;
-      404|405) echo "agmsg: this server has no route to take the name; the name on the account stays as it is." >&2 ;;
-      409) _remote_say_server_message "$(cat "$ar" 2>/dev/null || true)" 400
-           rm -f "$ab" "$ar" "$ah"
-           echo "agmsg: the server did not take the name (it is not the fresh first team any more, or the name is in use). Nothing was connected; the local team is unchanged apart from the backup." >&2
-           _ci_undo_quiet "$team" "$cfg" "$rec" "$bdir"; _ci_say refused name_taken 1 ;;
-      *) rm -f "$ab" "$ar" "$ah"; echo "agmsg: the server's answer to taking the name was unclear (HTTP $acode); run the same line again." >&2; _ci_say resumable cut 3 ;;
+      404|405|409)
+        _remote_say_server_message "$(cat "$ar" 2>/dev/null || true)" 400
+        rm -f "$ab" "$ar" "$ah"
+        if [ "$acode" = 409 ]; then
+          echo "agmsg: the server did not take the name: that team is no longer the fresh first team (another computer took it), or the name is in use. Nothing of team '$team' was changed." >&2
+        else
+          echo "agmsg: this server has no route to take the name, so it is not safe to go on. Nothing of team '$team' was changed." >&2
+        fi
+        rm -f "$rec"; rm -rf "$bdir"
+        _ci_say refused name_taken 1 ;;
+      *) rm -f "$ab" "$ar" "$ah"; echo "agmsg: the server's answer was not clear (HTTP $acode). The request may have reached it; run the same line again." >&2; _ci_say resumable cut 3 ;;
     esac
     rm -f "$ab" "$ar" "$ah"
     _ci_mark taken
   fi
   if [ "$rank" -lt 4 ]; then
+    # the seats' lock files exist under both names before the config names the new id
+    _ci_claim_links "$old_id" "$into" || { echo "agmsg: the seats' claim files could not be linked; run the same line again." >&2; _ci_say resumable cut 3; }
     # The new id and the binding are ONE write: the registration is adopted into a copy of the config
     # that already has the new id and no old key or binding, and that copy replaces config.json.
     local cand="$cfg.into.$$" cesc
@@ -6272,11 +6290,16 @@ cmd_connect_into() {
     mv -f "$cand" "$cfg"; local mv_rc=$?
     agmsg_lock_release
     [ "$mv_rc" -eq 0 ] || { echo "agmsg: the configuration could not be replaced; run the same line again." >&2; _ci_say resumable cut 3; }
+    _ci_put_aside "$team" "$bdir"
     _ci_mark bound
   fi
   if [ "$rank" -lt 5 ]; then
     bash "$SCRIPT_DIR/internal/migrate-team-store.sh" "$team" \
       || { echo "agmsg: the store move failed; run the same line again." >&2; _ci_say resumable cut 3; }
+    # Records of an OLD key in the roster journal are kept out of the first push to the new team.
+    "$(agmsg_resolve_node)" "$SCRIPT_DIR/internal/connect-into-journal.mjs" hold "$TEAMS_DIR/$team" \
+      "$(_remote_read_config_field "$cfg" '$.remote_binding.server_instance_id')" "$into" >/dev/null \
+      || { echo "agmsg: the old key records could not be held back from the push; nothing was sent. Run the same line again." >&2; _ci_say resumable cut 3; }
     if [ -n "$pos" ]; then
       _remote_history_start_after "$team" "$cfg" "$pos" \
         || { echo "agmsg: the push could not be set to start from now; nothing was sent. Run the same line again." >&2; _ci_say resumable cut 3; }
@@ -6296,17 +6319,8 @@ cmd_connect_into() {
   fi
   rm -f "$rec"
   echo "Connected: team '$team' is now connected to the cloud team, with its members and its history kept here. Earlier messages stay on this computer." >&2
+  echo "agmsg: a copy of the team's earlier settings (it may hold its old key) is kept in $bdir; it is never deleted by this command." >&2
   _ci_say connected "" 0
-}
-
-# Puts the backup back after a refusal that came before the id changed: nothing else to undo.
-_ci_undo_quiet() {   # <team> <cfg> <rec> <bdir>
-  local team="$1" cfg="$2" rec="$3" bdir="$4" kd f
-  kd="$CONNECTION_ROOT/run/remote-credentials/$team/keys"
-  mkdir -p "$kd"
-  for f in "$bdir/keys"/*.key; do [ -e "$f" ] && mv -f "$f" "$kd/"; done
-  [ ! -f "$bdir/keys/stored-sync-config.json" ] || { mkdir -p "$CONNECTION_ROOT/db/remote-sync"; mv -f "$bdir/keys/stored-sync-config.json" "$CONNECTION_ROOT/db/remote-sync/$team.json"; }
-  rm -f "$rec"
 }
 
 # --into-status [--json]: read-only list of unfinished connects (one JSON line), exit 0.
@@ -6321,33 +6335,6 @@ _ci_status() {
   done
   printf '{"resumable":[%s]}\n' "$out"
   exit 0
-}
-
-# --into-undo: puts the id, the settings and the key files back, only while nothing could have been sent.
-_ci_undo() {   # <team> <cfg> <rec>
-  local team="$1" cfg="$2" rec="$3" stage bdir old_id rank
-  if ! [ -f "$rec" ]; then
-    _ci_refuse cut "no unfinished connect of team '$team' is recorded; if it is connected, use: remote.sh disconnect $(agmsg_shq "$team")"
-  fi
-  stage="$(_ci_rec_field "$rec" stage)"; bdir="$(_ci_rec_field "$rec" backup)"; old_id="$(_ci_rec_field "$rec" old_id)"
-  _CI_CLOUD_ID="$(_ci_rec_field "$rec" new_id)"
-  rank="$(_ci_stage_rank "$stage")"
-  if [ "$rank" -ge 6 ] || _remote_engine_running_for "$team"; then
-    _ci_refuse cut "the key of team '$team' was already installed, so messages may have been sent; use: remote.sh disconnect $(agmsg_shq "$team")"
-  fi
-  [ "$rank" -lt 2 ] || [ -f "$bdir/config.json" ] || _ci_refuse cut "the backup ($bdir) is missing; nothing was put back."
-  if [ "$rank" -ge 2 ]; then
-    agmsg_lock_acquire "$TEAMS_DIR/$team" || exit 1
-    cp -p "$bdir/config.json" "$cfg.tmp.$$" && mv -f "$cfg.tmp.$$" "$cfg"
-    agmsg_lock_release
-    local kd="$CONNECTION_ROOT/run/remote-credentials/$team/keys" f
-    mkdir -p "$kd"
-    for f in "$bdir/keys"/*.key; do [ -e "$f" ] && mv -f "$f" "$kd/"; done
-    [ ! -f "$bdir/keys/stored-sync-config.json" ] || { mkdir -p "$CONNECTION_ROOT/db/remote-sync"; mv -f "$bdir/keys/stored-sync-config.json" "$CONNECTION_ROOT/db/remote-sync/$team.json"; }
-  fi
-  rm -f "$rec"
-  echo "agmsg: team '$team' is back as it was (id $old_id). The backup stays at $bdir." >&2
-  _ci_say connected undone 0
 }
 
 # true when the team's own sync engine is running (pidfile check only)
@@ -10160,7 +10147,7 @@ esac
 case "${1:-}" in
   # connect --help (first argument only): the usage line on stdout, exit 0, ahead of python3, the gates and
   # the backup wrapper, so a probe touches nothing and never counts as a connect.
-  connect) shift; case " $* " in *" --into "*|*" --into="*|*" --into-undo "*|*" --into-status "*) agmsg_require_python3 "remote connect" || exit 1; agmsg_duet_run_then_backup "$SKILL_DIR" cmd_connect_into "$@"; exit $? ;; esac; if [ "${1:-}" = "--help" ]; then printf 'Usage: %s\n' "$_REMOTE_CONNECT_USAGE"; printf 'Usage: %s\n' "$_CI_USAGE"; exit 0; fi; agmsg_require_python3 "remote connect" || exit 1; agmsg_dots_gate "$SKILL_DIR" || exit 1; agmsg_duet_run_then_backup "$SKILL_DIR" cmd_connect "$@" ;;
+  connect) shift; case " $* " in *" --into "*|*" --into="*|*" --into-status "*) agmsg_require_python3 "remote connect" || exit 1; agmsg_duet_run_then_backup "$SKILL_DIR" cmd_connect_into "$@"; exit $? ;; esac; if [ "${1:-}" = "--help" ]; then printf 'Usage: %s\n' "$_REMOTE_CONNECT_USAGE"; printf 'Usage: %s\n' "$_CI_USAGE"; exit 0; fi; agmsg_require_python3 "remote connect" || exit 1; agmsg_dots_gate "$SKILL_DIR" || exit 1; agmsg_duet_run_then_backup "$SKILL_DIR" cmd_connect "$@" ;;
   pull) shift; agmsg_require_python3 "remote pull" || exit 1; agmsg_require_jq "remote pull" || exit 1; agmsg_dots_gate "$SKILL_DIR" || exit 1; agmsg_duet_run_then_backup "$SKILL_DIR" cmd_pull "$@" ;;
   unlock) shift; agmsg_require_python3 "remote unlock" || exit 1; agmsg_duet_run_then_backup "$SKILL_DIR" cmd_unlock "$@" ;;
   escrow-publish) shift; cmd_escrow_publish "$@" ;;
